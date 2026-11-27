@@ -1,0 +1,42 @@
+﻿# Python environments and caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+# Backups and temporary files
+*.bak
+*.before_*.bak
+*.zip
+backup_*/
+
+# Generated data and test results
+cadquery_agent_runs/
+cadevolve_row32_test/
+_cadio_package/
+webapp/runs/
+build/
+dist/
+
+# Tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets and local configuration
+.env
+.env.*
+
+# Temporary diagnostics and patch scripts
+apply_*.py
+debug_*.py
+
+# Additional local and generated files
+backups/
+backup_cadio_universal_*/
+_math_core_install/
+payload/
+*.zip
+*.log
+*.tmp
+CADIO_INTEGRATION_DIAGNOSTIC.txt

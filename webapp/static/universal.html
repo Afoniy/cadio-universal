@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CADio Universal — Cut Feature Optimizer</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/cadio.css">
+  <link rel="stylesheet" href="/static/universal.css">
+  <script type="importmap">
+    {"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}
+  </script>
+</head>
+<body>
+  <header class="nav">
+    <a class="brand" href="/">CAD<span>LAB</span></a>
+    <div class="nav-right"><span class="tag">CADio 0.5.1 · Universal cut features</span><a href="/cadio">Classic beam engine ↗</a><a id="constructionTreeLink" href="/cadio/tree">Дерево построения ↗</a><a href="https://huggingface.co/datasets/MRiabov/cadevolve-parquet/viewer" target="_blank" rel="noreferrer">CADEvolve ↗</a></div>
+  </header>
+  <main class="wrap">
+    <section class="hero universal-hero">
+      <div class="eyebrow">CADQUERY SOURCE → FEATURE EXTRACTION → CONSTRAINED SEARCH</div>
+      <h1>Одна деталь.<br><em>Больше типов геометрии.</em></h1>
+      <p>Анализируй и оптимизируй распознанные 2D-профили реальных CadQuery cut-инструментов: отверстия, пазы, полилинии, сплайны и кривые. Внешние CAD-операции сохраняются; каждый кандидат проверяется на настоящем B-Rep.</p>
+      <div class="capability-chips"><span>circle · rect · ellipse</span><span>slot2D · polygon</span><span>polyline · spline · arcs</span><span>hole · cboreHole · cskHole</span><span>cut · cutBlind · cutThruAll</span></div>
+    </section>
+
+    <section class="universal-layout">
+      <div class="panel universal-input">
+        <div class="heading"><span>01</span><div><h2>Исходная CAD-модель</h2><p>Код из Hugging Face или собственный CadQuery Python</p></div></div>
+        <div class="form-row">
+          <label for="rowIndex">Строка CADEvolve</label>
+          <div class="inline"><input id="rowIndex" type="number" min="0" value="32"><button id="loadRow" class="secondary">Загрузить</button></div>
+        </div>
+        <div class="form-row">
+          <label for="searchQuery">Поиск по кодам датасета</label>
+          <div class="inline"><input id="searchQuery" placeholder="circle, polyline, cutBlind, cboreHole"><button id="searchRows" class="secondary">Найти</button></div>
+        </div>
+        <div id="searchResults" class="search-results empty compact">Можно искать по названиям CadQuery-операций и фрагментам исходного кода.</div>
+        <label for="code">CadQuery Python</label>
+        <textarea id="code" class="universal-code" spellcheck="false" placeholder="import cadquery as cq&#10;...&#10;result = part"></textarea>
+        <div class="heading brief-heading"><span>02</span><div><h2>Инженерное задание</h2><p>Поддерживаемые условия переводятся в явные параметры</p></div></div>
+        <label for="prompt">Промпт</label>
+        <textarea id="prompt" class="prompt universal-prompt" spellcheck="false">Максимизировать центральный момент инерции относительно выбранной оси. Сохранить внешние габариты. Оптимизировать размеры и форму отверстий. Минимальная толщина стенки 2 мм.</textarea>
+        <div class="settings-grid">
+          <label>Ось изгиба<select id="bendingAxis"><option value="X">X</option><option value="Y" selected>Y</option><option value="Z">Z</option></select></label>
+          <label>Ось сечения<select id="sectionAxis"><option value="auto" selected>Автоматически</option><option value="X">X</option><option value="Y">Y</option><option value="Z">Z</option></select></label>
+          <label>Мин. зазор, мм<input id="minWall" type="number" min="0" max="100" step="0.1" value="2"></label>
+          <label>Макс. масштаб оси<input id="maxScale" type="number" min="1.01" max="5" step="0.05" value="1.8"></label>
+          <label>Итерации<input id="steps" type="number" min="1" max="500" step="1" value="40"></label>
+          <label>Сечения по длине<input id="stations" type="number" min="3" max="21" step="2" value="5"></label>
+          <label>Сечения проверки зазоров<input id="clearanceStations" type="number" min="3" max="101" step="2" value="21"></label>
+          <label>??????????? ????????????<input id="restarts" type="number" min="1" max="10" step="1" value="3"></label>
+        </div>
+        <label class="position-toggle"><input id="allowMultipleSolids" type="checkbox"><span>Допускать несколько отдельных твёрдых тел (без автоматического слияния)</span></label>
+        <div class="settings-grid size-settings">
+          <label class="position-toggle"><input id="optimizeSizes" type="checkbox" checked><span>Оптимизировать радиусы, диаметры и размеры профилей</span></label>
+          <label>Макс. изменение размера<input id="maxSizeScale" type="number" min="1.01" max="3" step="0.05" value="1.5"></label>
+          <label>Допуск изменения объёма, %<input id="maxVolumeChange" type="number" min="0.1" max="25" step="0.5" value="5"></label>
+        </div>
+        <p class="small-section">Когда оптимизация размеров включена, общий масштаб каждого отверстия меняется независимо от его формы; изменение объёма материала ограничено заданным процентом. Сними галочку, чтобы вернуться к режиму сохранения объёма.</p>
+        <label class="position-toggle"><input id="optimizePositions" type="checkbox"><span>Разрешить смещение целых вырезающих инструментов (только cut(tool))</span></label>
+        <div class="actions"><button id="analyze" class="secondary">Анализировать геометрию</button><button id="optimize" class="primary">Запустить оптимизацию</button></div>
+        <label class="consent"><input id="consent" type="checkbox"><span>Я доверяю этому Python-коду и разрешаю его локальное выполнение CadQuery/OpenCascade. Понимаю, что AST-фильтр не является песочницей.</span></label>
+        <div class="status" id="status">Загрузи модель из CADEvolve или вставь CadQuery-код, затем выполни статический анализ.</div>
+      </div>
+
+      <div class="panel universal-analysis">
+        <div class="heading"><span>03</span><div><h2>Что найдено</h2><p>Статический анализ без исполнения кода</p></div></div>
+        <div id="analysisSummary" class="empty">Здесь появятся операции вырезания, профили, рабочие плоскости, переменные и ограничения.</div>
+        <div class="heading audit-heading"><span>04</span><div><h2>Аудит CADEvolve</h2><p>Проверка совместимости строк без запуска Python</p></div></div>
+        <div class="audit-controls"><label>Начальная строка<input id="auditStart" type="number" min="0" value="32"></label><label>Количество<input id="auditCount" type="number" min="1" max="30" value="10"></label><button id="audit" class="secondary">Проверить строки</button></div>
+        <div id="auditSummary" class="empty compact">Аудит классифицирует исходники по найденным cut-профилям. Поддержка AST ещё не доказывает, что B-Rep оптимизируется без потери объёма.</div>
+        <div id="auditTable" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <section class="panel results universal-results" id="results">
+      <div class="heading"><span>05</span><div><h2>Геометрия до и после</h2><p>Вращение мышью, масштабирование, цветные оси X/Y/Z. Оба окна показывают STL из результата B-Rep.</p></div></div>
+      <div class="viewers">
+        <div class="viewer-card"><div class="viewer-title">ИСХОДНАЯ ДЕТАЛЬ <span id="beforeInfo">—</span></div><div id="beforeViewer" class="viewer"><div class="viewer-empty">Исходная модель появится после оптимизации</div></div></div>
+        <div class="viewer-card"><div class="viewer-title">ОПТИМИЗИРОВАННАЯ ДЕТАЛЬ <span id="afterInfo">—</span></div><div id="afterViewer" class="viewer"><div class="viewer-empty">Ожидает результат</div></div></div>
+      </div>
+      <div id="metrics" class="metrics"></div>
+      <div id="downloads" class="downloads"></div>
+    </section>
+    <footer>CADio 0.5.1 · Размер и форма автоматически меняются у распознанных 2D-профилей и прямых отверстий; произвольные нераспознанные Python/CadQuery-конструкции не переписываются. Проверка минимального зазора выполняется на дискретных сечениях, а не как полная 3D-гарантия толщины. FEA не выполняется. Работай только с доверенным кодом и держи сервер на 127.0.0.1.</footer>
+  </main>
+  <script type="module" src="/static/universal.js"></script>
+</body>
+</html>

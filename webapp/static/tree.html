@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CADio — Дерево построения</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/tree.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">CAD<span>LAB</span></a>
+    <nav><a id="returnUniversal" href="/cadio/universal">Универсальный оптимизатор ↗</a><a href="/cadio">CADio ↗</a></nav>
+  </header>
+  <main class="page">
+    <section class="hero">
+      <div class="eyebrow">SOURCE PROVENANCE · OPERATIONS · DEPENDENCIES</div>
+      <h1>Дерево <em>построения</em></h1>
+      <p>Статическая карта исходного CadQuery-кода: цепочки Workplane, профили, 3D-операции, вырезы, преобразования, переменные и зависимости между ними. Код модели здесь не исполняется.</p>
+    </section>
+
+    <section class="panel source-panel">
+      <div class="panel-heading"><div><span class="step">01</span><h2>Исходный код детали</h2></div><div class="actions"><button id="loadExample" class="secondary">Загрузить CADEvolve 32</button><button id="buildGraph" class="primary">Построить дерево</button></div></div>
+      <textarea id="sourceCode" spellcheck="false" placeholder="Вставь CadQuery Python или открой эту страницу из CADio Universal — код перенесётся автоматически."></textarea>
+      <div id="status" class="status">Ожидает исходный код. Можно загрузить пример CADEvolve или вставить собственную модель.</div>
+    </section>
+
+    <section id="graphSection" class="graph-section hidden">
+      <div class="stats" id="stats"></div>
+      <div class="graph-toolbar panel">
+        <div><strong>Граф операций и зависимостей</strong><small id="graphMeta">—</small></div>
+        <input id="filter" type="search" placeholder="Фильтр: cut, circle, wp6, fillet…">
+      </div>
+      <div class="graph-layout">
+        <section class="panel tree-panel">
+          <div class="section-title"><h2>Иерархия построения</h2><span>нажми на узел для подробностей</span></div>
+          <div class="legend">
+            <span class="legend-profile">Профиль</span><span class="legend-solid">3D-операция</span><span class="legend-boolean">Булева</span><span class="legend-transform">Преобразование</span><span class="legend-variable">Переменная</span>
+          </div>
+          <div id="tree" class="tree"></div>
+        </section>
+        <aside class="panel detail-panel">
+          <div class="section-title"><h2>Выбранный узел</h2><span id="selectedId">—</span></div>
+          <div id="details" class="details empty">Выбери операцию в дереве, чтобы увидеть её строку исходника, параметры и входящие/исходящие связи.</div>
+        </aside>
+      </div>
+      <section class="panel warnings-panel">
+        <div class="section-title"><h2>Покрытие и ограничения</h2><span>что именно описывает граф</span></div>
+        <div id="coverage"></div>
+        <ul id="warnings"></ul>
+      </section>
+    </section>
+    <footer>CADio Construction Graph 1.0 · Источник истины — исходный Python-код. Это статическое дерево операций и зависимостей, а не восстановленная история OpenCascade B-Rep и не результат исполнения модели. Циклы показываются как шаблоны, ветви — как возможные пути. Геометрические проверки и оптимизация выполняются отдельно в CADio Universal.</footer>
+  </main>
+  <script src="/static/tree.js" defer></script>
+</body>
+</html>

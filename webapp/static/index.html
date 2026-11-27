@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CAD Lab 0.3 — CadQuery Optimization Studio</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <a class="brand" href="/">
+        <span class="brand-mark"><span></span><span></span><span></span></span>
+        <span><strong>CAD<span class="brand-accent">LAB</span></strong><small>OPTIMIZATION STUDIO</small></span>
+      </a>
+      <div class="topbar-right">
+        <span class="connection"><i></i><span id="connectionText">Проверка агента…</span></span>
+        <a class="hf-link" href="/cadio">CADio Workspace <span>↗</span></a><a class="hf-link" href="/cadio/universal">Universal Engine <span>↗</span></a><a class="hf-link" href="/cadio/tree">Construction Tree <span>↗</span></a><a class="hf-link" href="https://huggingface.co/datasets/MRiabov/cadevolve-parquet/viewer" target="_blank" rel="noreferrer">CADEvolve <span>↗</span></a>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero-row">
+        <div>
+          <div class="eyebrow"><span class="eyebrow-line"></span> PARAMETRIC ENGINEERING WORKSPACE</div>
+          <h1>От исходного кода<br><em>к лучшей геометрии.</em></h1>
+          <p class="hero-copy">Загружай CAD-примеры из CADEvolve, запускай оптимизацию CadQuery и сравнивай форму детали до и после.</p>
+        </div>
+        <div class="hero-stat"><strong>2M<span>+</span></strong><small>записей в датасете<br>CADEvolve</small></div>
+      </section>
+
+      <section class="workspace-grid">
+        <aside class="sidebar">
+          <div class="panel section-panel">
+            <div class="panel-heading"><span class="step">01</span><div><h2>Источник модели</h2><p>Hugging Face Dataset Viewer</p></div></div>
+            <label class="field-label" for="rowIndex">Номер строки датасета</label>
+            <div class="inline-field">
+              <input id="rowIndex" type="number" min="0" value="32" step="1">
+              <button class="icon-button" id="loadRowBtn" title="Загрузить строку" aria-label="Загрузить строку">↓</button>
+            </div>
+            <div class="field-hint">config: default · split: train</div>
+            <div class="search-divider"><span>или найди по тексту</span></div>
+            <div class="search-field"><span>⌕</span><input id="searchInput" type="text" placeholder="Например, profile_polyline"><button id="searchBtn">Найти</button></div>
+            <div id="searchResults" class="search-results hidden"></div>
+            <div id="rowMeta" class="row-meta hidden"></div>
+          </div>
+
+          <div class="panel section-panel">
+            <div class="panel-heading"><span class="step">02</span><div><h2>Параметры задачи</h2><p>Цель и геометрические ограничения</p></div></div>
+            <label class="field-label" for="axisSelect">Ось изгиба</label>
+            <select id="axisSelect"><option value="X" selected>X — горизонтальная</option><option value="Y">Y — вертикальная</option></select>
+            <div class="two-fields">
+              <div><label class="field-label" for="minWall">Мин. стенка, мм</label><input id="minWall" type="number" min="0.1" step="0.5" value="2"></div>
+              <div><label class="field-label" for="minSize">Мин. размер, мм</label><input id="minSize" type="number" min="0.1" step="1" value="30"></div>
+            </div>
+            <div class="two-fields">
+              <div><label class="field-label" for="steps">Шаги</label><input id="steps" type="number" min="1" max="500" value="80"></div>
+              <div><label class="field-label" for="optimizer">Метод</label><select id="optimizer"><option>L-BFGS-B</option><option>Adam</option><option>auto</option></select></div>
+            </div>
+            <div class="two-fields">
+              <div><label class="field-label" for="restarts">Перезапуски</label><input id="restarts" type="number" min="0" max="10" value="1"></div>
+              <div><label class="field-label" for="patience">Терпение</label><input id="patience" type="number" min="1" max="200" value="25"></div>
+            </div>
+            <label class="check-row"><input type="checkbox" id="preserveArea"><span class="fake-check"></span><span>Сохранять площадь профиля</span></label>
+            <button class="run-button" id="optimizeBtn"><span class="run-icon">▶</span><span>Запустить оптимизацию</span><span class="button-arrow">↗</span></button>
+            <div class="field-hint">Оптимизация выполняется локально через твой cadquery_agent.py</div>
+          </div>
+
+          <div class="panel code-panel">
+            <div class="panel-heading"><span class="step">03</span><div><h2>CadQuery-код</h2><p>Можно вставить или отредактировать</p></div></div>
+            <div class="editor-top"><span><i class="python-dot"></i> PYTHON</span><span id="codeState">ОЖИДАЕТ КОД</span></div>
+            <textarea id="codeEditor" spellcheck="false" placeholder="Загрузи строку датасета или вставь CadQuery-код сюда…"></textarea>
+            <label class="check-row execution-trust"><input type="checkbox" id="confirmExecution"><span class="fake-check"></span><span>Я доверяю этому коду и разрешаю его локальное выполнение</span></label>
+            <div class="execution-warning">Python-код модели выполняется локально с правами текущего пользователя. AST-фильтр — предварительная проверка, а не песочница. Не запускай неизвестный код.</div>
+            <button class="secondary-button" id="previewBtn">Построить исходную 3D-модель <span>↗</span></button>
+            <div class="compat-box" id="compatibilityBox"><span class="compat-muted">Анализ совместимости появится после загрузки кода.</span></div>
+          </div>
+
+          <div class="panel section-panel benchmark-panel">
+            <div class="panel-heading"><span class="step">04</span><div><h2>Пакетный тест CADEvolve</h2><p>Проверка серии записей датасета</p></div></div>
+            <div class="two-fields">
+              <div><label class="field-label" for="benchmarkStart">Первая строка</label><input id="benchmarkStart" type="number" min="0" value="32"></div>
+              <div><label class="field-label" for="benchmarkCount">Количество</label><input id="benchmarkCount" type="number" min="1" max="20" value="10"></div>
+            </div>
+            <label class="field-label" for="benchmarkMode">Режим тестирования</label>
+            <select id="benchmarkMode"><option value="inspect">Только анализ AST (без запуска кода)</option><option value="optimize">Попробовать оптимизацию (до 3 строк)</option></select>
+            <button class="secondary-button" id="benchmarkBtn">Запустить пакетный тест <span>↗</span></button>
+            <div id="benchmarkSummary" class="benchmark-summary">Сначала запусти анализ, чтобы увидеть, какие конструкции поддерживаются ядром.</div>
+            <div id="benchmarkResults" class="benchmark-results"></div>
+          </div>
+        </aside>
+
+        <section class="visual-column">
+          <div class="visual-header">
+            <div><div class="eyebrow"><span class="eyebrow-line"></span> GEOMETRY INSPECTOR</div><h2>Сравнение геометрии</h2></div>
+            <div class="view-actions"><button class="view-chip active" id="syncBtn"><span>⟲</span> Синхронный вид</button><button class="view-chip" id="resetViewBtn">Сбросить камеры</button></div>
+          </div>
+
+          <div class="model-grid">
+            <article class="model-card">
+              <div class="model-card-head"><div><span class="model-kicker">ORIGINAL MODEL</span><h3>До оптимизации</h3></div><span class="model-dot before-dot"></span></div>
+              <div class="viewer" id="beforeViewer"><div class="viewer-placeholder"><div class="placeholder-cube">◇</div><span>Загрузи модель,<br>чтобы увидеть геометрию</span></div><div class="axis-legend"><span><i class="axis-x"></i>X</span><span><i class="axis-y"></i>Y</span><span><i class="axis-z"></i>Z</span></div><span class="viewer-hint">ЛКМ — вращение · колесо — масштаб</span></div>
+              <div class="model-stats" id="beforeStats"><div><small>ОБЪЁМ</small><strong>—</strong></div><div><small>ГАБАРИТЫ</small><strong>—</strong></div><div><small>СТАТУС</small><strong class="muted-value">Не загружена</strong></div></div>
+            </article>
+            <article class="model-card after-card">
+              <div class="model-card-head"><div><span class="model-kicker">OPTIMIZED MODEL</span><h3>После оптимизации</h3></div><span class="model-dot after-dot"></span></div>
+              <div class="viewer" id="afterViewer"><div class="viewer-placeholder"><div class="placeholder-cube after-cube">◇</div><span>Результат появится<br>после оптимизации</span></div><div class="axis-legend"><span><i class="axis-x"></i>X</span><span><i class="axis-y"></i>Y</span><span><i class="axis-z"></i>Z</span></div><span class="viewer-hint">ЛКМ — вращение · колесо — масштаб</span></div>
+              <div class="model-stats" id="afterStats"><div><small>ОБЪЁМ</small><strong>—</strong></div><div><small>ГАБАРИТЫ</small><strong>—</strong></div><div><small>СТАТУС</small><strong class="muted-value">Ожидает</strong></div></div>
+            </article>
+          </div>
+
+          <section class="results-panel panel" id="resultsPanel">
+            <div class="results-heading"><div><span class="model-kicker">OPTIMIZATION REPORT</span><h3>Результаты расчёта</h3></div><span class="result-status" id="resultStatus">НЕТ РАСЧЁТА</span></div>
+            <div class="metric-grid">
+              <div class="metric-card primary-metric"><small>ИЗМЕНЕНИЕ МОМЕНТА ИНЕРЦИИ</small><strong id="improvementValue">—</strong><span>центральный момент, %</span></div>
+              <div class="metric-card"><small>МОМЕНТ ДО</small><strong id="inertiaBefore">—</strong><span>мм⁴</span></div>
+              <div class="metric-card"><small>МОМЕНТ ПОСЛЕ</small><strong id="inertiaAfter">—</strong><span>мм⁴</span></div>
+              <div class="metric-card"><small>ИЗМЕНЕНИЕ ОБЪЁМА</small><strong id="volumeChange">—</strong><span>проценты</span></div>
+            </div>
+            <div class="result-bottom"><div id="resultMessage">После расчёта здесь появятся метрики, проверки ограничений и ссылки на экспорт.</div><div class="download-links" id="downloadLinks"></div></div>
+          </section>
+        </section>
+      </section>
+
+      <div class="toast" id="toast" role="status"></div>
+    </main>
+    <footer><span>CAD LAB <b>·</b> LOCAL WORKSPACE</span><span>Powered by CadQuery · CADEvolve · Three.js</span><span class="footer-safe">Python-код исполняется локально</span></footer>
+  </div>
+  <script type="module" src="/static/app.js?v=0.3.0"></script>
+</body>
+</html>

@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CADio — Semantic CAD Optimizer</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/cadio.css">
+  <script type="importmap">
+    {"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}
+  </script>
+</head>
+<body>
+  <header class="nav"><a class="brand" href="/">CAD<span>LAB</span></a><div class="nav-right"><span class="tag">CADio 0.5.1 · Semantic optimizer</span><a href="/cadio/universal">Universal Engine ↗</a><a href="/cadio/tree">Дерево построения ↗</a><a href="https://huggingface.co/datasets/MRiabov/cadevolve-parquet/viewer" target="_blank" rel="noreferrer">CADEvolve ↗</a></div></header>
+  <main class="wrap">
+    <section class="hero">
+      <div class="eyebrow">ENGINEERING BRIEF → PARAMETRIC SEARCH → CAD OUTPUT</div>
+      <h1>Оптимизируй не числа.<br><em>Оптимизируй конструкцию.</em></h1>
+      <p>Загрузи CadQuery-код, опиши инженерные условия и получи проверенный результат для поддерживаемого параметрического семейства.</p>
+    </section>
+    <section class="grid">
+      <div class="panel input-panel">
+        <div class="heading"><span>01</span><div><h2>Исходная модель</h2><p>Код из CADEvolve или собственный CadQuery Python</p></div></div>
+        <div class="row-field"><label for="rowIndex">Номер строки Hugging Face</label><div class="inline"><input id="rowIndex" type="number" min="0" value="32"><button id="loadRow" class="secondary">Загрузить строку</button></div></div>
+        <div class="row-field"><label for="datasetQuery">Поиск по кодам CADEvolve</label><div class="inline"><input id="datasetQuery" type="text" placeholder="Например: rect, circle, polyline, cutBlind"><button id="searchDataset" class="secondary">Найти</button></div></div>
+        <div id="datasetSearchResults" class="search-results empty compact">Введите фрагмент CadQuery-кода или имя операции, чтобы найти записи в датасете.</div>
+        <label for="code">CadQuery-код</label>
+        <textarea id="code" spellcheck="false" placeholder="import cadquery as cq&#10;...&#10;result = part"></textarea>
+        <div class="heading brief-heading"><span>02</span><div><h2>Инженерное задание</h2><p>Ограничения переводятся в формальную задачу</p></div></div>
+        <label for="prompt">Промпт оптимизации</label>
+        <textarea id="prompt" class="prompt" spellcheck="false">Увеличить изгибную жёсткость относительно горизонтальной оси X. Сохранить внешние габариты, длину, количество полостей и количество материала. Разрешается менять ширину прямоугольных сквозных полостей; их площадь сохраняется. Минимальная толщина стенки 2 мм.</textarea>
+        <div class="actions"><button id="analyze" class="secondary">Анализировать задачу</button><button id="optimize" class="primary">Запустить оптимизацию</button></div>
+        <label class="consent"><input id="consent" type="checkbox"><span>Я доверяю этому CadQuery-коду и разрешаю его локальное выполнение для построения и оптимизации модели.</span></label>
+        <div class="status" id="status">Готов к анализу. Сначала загрузи код или вставь его вручную.</div>
+      </div>
+      <div class="panel analysis-panel">
+        <div class="heading"><span>03</span><div><h2>План оптимизации</h2><p>Система показывает, что фиксируется и что меняется</p></div></div>
+        <div id="taskSummary" class="empty">Здесь появятся распознанные параметры, ограничения и причина совместимости.</div>
+        <div class="heading audit-heading"><span>04</span><div><h2>Аудит CADEvolve</h2><p>Пакетный AST-анализ настоящих строк без запуска Python-кода</p></div></div>
+        <div class="audit-controls"><label>Начальная строка<input id="auditStart" type="number" value="32" min="0"></label><label>Количество<input id="auditCount" type="number" value="10" min="1" max="30"></label><button id="audit" class="secondary">Проверить датасет</button></div>
+        <div id="auditSummary" class="empty compact">Аудит покажет, сколько строк соответствует текущему узкому семейству CADio: центрированный прямоугольный box + rect()-полости.</div>
+        <div id="auditTable" class="table-wrap"></div>
+      </div>
+    </section>
+    <section class="panel results" id="results">
+      <div class="heading"><span>05</span><div><h2>До и после</h2><p>Настоящая STL-сетка из CadQuery B-Rep. Вращай модели мышью; обе камеры синхронизированы.</p></div></div>
+      <div class="viewers">
+        <div class="viewer-card"><div class="viewer-title">ИСХОДНАЯ МОДЕЛЬ <span id="beforeVolume">—</span></div><div id="beforeViewer" class="viewer"><div class="viewer-empty">Модель появится после успешной оптимизации</div></div></div>
+        <div class="viewer-card"><div class="viewer-title">ОПТИМИЗИРОВАННАЯ <span id="afterVolume">—</span></div><div id="afterViewer" class="viewer"><div class="viewer-empty">Ожидает результат</div></div></div>
+      </div>
+      <div id="metrics" class="metrics"></div>
+      <div id="downloads" class="downloads"></div>
+    </section>
+    <footer>CADio 0.5.1 — исследовательский оптимизатор. AST-фильтр не является песочницей. Запускай только доверенный код; сервер должен оставаться на 127.0.0.1.</footer>
+  </main>
+  <script type="module" src="/static/cadio.js"></script>
+</body>
+</html>
