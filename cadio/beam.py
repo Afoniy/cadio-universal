@@ -107,7 +107,7 @@ def _cadquery_shape(code: str):
 
 
 def _cad_inertia(shape, axis: str = "X") -> float:
-    """Measure Ix from the actual B-Rep section with OpenCascade properties."""
+    """Measure the selected centroidal area moment from the actual B-Rep section."""
     import cadquery as cq
     from OCP.GProp import GProp_GProps
     from OCP.BRepGProp import BRepGProp
@@ -239,10 +239,10 @@ def optimize_case(case: BeamCase, out_dir: str | Path, *, steps: int = 200,
         return float(props["Ix_mm4"] if bending_axis == "X" else props["Iy_mm4"])
 
     initial_props = exact_section_properties(case, w0, y0)
-    initial_ix = float(initial_props["Ix_mm4"])
+    initial_objective = exact_value(w0, y0)
     initial_volume_expected = float(initial_props["material_volume_mm3"])
     initial_brep = _validate_brep(case, _model_code(case, w0, y0), initial_volume_expected)
-    cad_ix_initial = _cad_inertia(initial_brep["shape"], bending_axis)
+    cad_objective_initial = _cad_inertia(initial_brep["shape"], bending_axis)
 
     evaluations = 0
     history: list[dict[str, Any]] = []
@@ -259,7 +259,7 @@ def optimize_case(case: BeamCase, out_dir: str | Path, *, steps: int = 200,
         if len(violation) and float(np.min(violation)) < -1e-7:
             penalty = float(np.sum(np.minimum(violation, 0.0) ** 2))
             value = exact_value(widths, ys)
-            return -value / max(abs(initial_ix), 1.0) + 1e4 * penalty
+            return -value / max(abs(initial_objective), 1.0) + 1e4 * penalty
         if objective_mode == "cad":
             candidate_code = _model_code(case, widths, ys)
             try:
@@ -270,8 +270,8 @@ def optimize_case(case: BeamCase, out_dir: str | Path, *, steps: int = 200,
         else:
             value = exact_value(widths, ys)
         history.append({"evaluation": evaluations, "widths_mm": widths, "y_offsets_mm": ys,
-                        "objective_Ix_mm4": value, "minimum_clearance_mm": float(np.min(violation)) if len(violation) else None})
-        return -value / max(abs(initial_ix), 1.0)
+                        "objective_axis": bending_axis, "objective_inertia_mm4": value, "minimum_clearance_mm": float(np.min(violation)) if len(violation) else None})
+        return -value / max(abs(initial_objective), 1.0)
 
     if optimizer_method == "SLSQP":
         result = minimize(
@@ -294,10 +294,10 @@ def optimize_case(case: BeamCase, out_dir: str | Path, *, steps: int = 200,
 
     best_code = _model_code(case, best_widths, best_ys)
     final_brep = _validate_brep(case, best_code, initial_volume_expected)
-    final_ix_exact = exact_value(best_widths, best_ys)
-    final_ix_cad = _cad_inertia(final_brep["shape"], bending_axis)
-    if abs(final_ix_cad - final_ix_exact) > max(1.0, abs(final_ix_exact) * 2e-5):
-        raise RuntimeError(f"Расхождение exact/CAD Ix слишком велико: {final_ix_exact:.6f} против {final_ix_cad:.6f} мм⁴.")
+    final_objective_exact = exact_value(best_widths, best_ys)
+    final_objective_cad = _cad_inertia(final_brep["shape"], bending_axis)
+    if abs(final_objective_cad - final_objective_exact) > max(1.0, abs(final_objective_exact) * 2e-5):
+        raise RuntimeError(f"Расхождение exact/CAD Ix слишком велико: {final_objective_exact:.6f} против {final_objective_cad:.6f} мм⁴.")
 
     output = Path(out_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -322,15 +322,15 @@ def optimize_case(case: BeamCase, out_dir: str | Path, *, steps: int = 200,
         "case": case.to_dict(),
         "settings": {"objective_mode": objective_mode, "bending_axis": bending_axis, "min_wall_mm": t, "optimize_vertical_offsets": optimize_offsets,
                      "max_iterations": steps, "seed": seed, "method": optimizer_method},
-        "initial": {"widths_mm": w0, "y_offsets_mm": y0, "objective_exact_mm4": initial_ix,
-                    "objective_cad_mm4": cad_ix_initial, "volume_mm3": initial_brep["volume_mm3"],
+        "initial": {"widths_mm": w0, "y_offsets_mm": y0, "objective_exact_mm4": initial_objective,
+                    "objective_cad_mm4": cad_objective_initial, "volume_mm3": initial_brep["volume_mm3"],
                     "bounds_mm": initial_brep["bounds_mm"]},
         "optimized": {"widths_mm": best_widths,
                       "heights_mm": [a / w for a, w in zip(areas, best_widths)],
-                      "y_offsets_mm": best_ys, "objective_exact_mm4": final_ix_exact,
-                      "objective_cad_mm4": final_ix_cad, "volume_mm3": final_brep["volume_mm3"],
+                      "y_offsets_mm": best_ys, "objective_exact_mm4": final_objective_exact,
+                      "objective_cad_mm4": final_objective_cad, "volume_mm3": final_brep["volume_mm3"],
                       "bounds_mm": final_brep["bounds_mm"]},
-        "relative_improvement_percent": (final_ix_cad / cad_ix_initial - 1) * 100.0,
+        "relative_improvement_percent": (final_objective_cad / cad_objective_initial - 1) * 100.0,
         "objective_metric": f"I{bending_axis}",
         "volume_change_percent": (final_brep["volume_mm3"] / initial_brep["volume_mm3"] - 1) * 100.0,
         "material_area_preserved": abs(final_props["area_mm2"] - initial_area) < 1e-8,

@@ -3,56 +3,154 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>CADio — Дерево построения</title>
+  <meta name="theme-color" content="#0b1017">
+  <title>CADio — Geometry Workbench</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/static/tree.css">
+  <script type="importmap">
+    {"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}
+  </script>
 </head>
 <body>
-  <header class="topbar">
-    <a class="brand" href="/">CAD<span>LAB</span></a>
-    <nav><a id="returnUniversal" href="/cadio/universal">Универсальный оптимизатор ↗</a><a href="/cadio">CADio ↗</a></nav>
+  <header class="appbar">
+    <a class="brand" href="/" aria-label="CADio home"><span class="brand-mark">C</span><span class="brand-name">CADio</span><span class="brand-divider"></span><span class="brand-product">GEOMETRY WORKBENCH</span></a>
+    <div class="appbar-center"><span class="connection-dot"></span><span>Локальная рабочая сессия</span><span class="app-version">0.5.1</span></div>
+    <nav class="app-nav"><a id="returnUniversal" href="/cadio/universal">Universal Optimizer</a><a href="/cadio">CADio</a></nav>
   </header>
-  <main class="page">
-    <section class="hero">
-      <div class="eyebrow">SOURCE PROVENANCE · OPERATIONS · DEPENDENCIES</div>
-      <h1>Дерево <em>построения</em></h1>
-      <p>Статическая карта исходного CadQuery-кода: цепочки Workplane, профили, 3D-операции, вырезы, преобразования, переменные и зависимости между ними. Код модели здесь не исполняется.</p>
-    </section>
 
-    <section class="panel source-panel">
-      <div class="panel-heading"><div><span class="step">01</span><h2>Исходный код детали</h2></div><div class="actions"><button id="loadExample" class="secondary">Загрузить CADEvolve 32</button><button id="buildGraph" class="primary">Построить дерево</button></div></div>
-      <textarea id="sourceCode" spellcheck="false" placeholder="Вставь CadQuery Python или открой эту страницу из CADio Universal — код перенесётся автоматически."></textarea>
-      <div id="status" class="status">Ожидает исходный код. Можно загрузить пример CADEvolve или вставить собственную модель.</div>
-    </section>
-
-    <section id="graphSection" class="graph-section hidden">
-      <div class="stats" id="stats"></div>
-      <div class="graph-toolbar panel">
-        <div><strong>Граф операций и зависимостей</strong><small id="graphMeta">—</small></div>
-        <input id="filter" type="search" placeholder="Фильтр: cut, circle, wp6, fillet…">
+  <main class="workbench">
+    <section class="workbench-heading">
+      <div class="heading-left">
+        <div class="eyebrow">ENGINEERING INSPECTION / PARAMETRIC GEOMETRY</div>
+        <div class="heading-title-row"><h1>Исследователь конструкции</h1><span class="source-badge"><i></i> SOURCE MODEL</span></div>
+        <p>Разбирай последовательность построения, изучай геометрию профилей и проверяй математические характеристики детали.</p>
       </div>
-      <div class="graph-layout">
-        <section class="panel tree-panel">
-          <div class="section-title"><h2>Иерархия построения</h2><span>нажми на узел для подробностей</span></div>
-          <div class="legend">
-            <span class="legend-profile">Профиль</span><span class="legend-solid">3D-операция</span><span class="legend-boolean">Булева</span><span class="legend-transform">Преобразование</span><span class="legend-variable">Переменная</span>
+      <div class="heading-actions">
+        <button id="loadExample" class="button button-quiet" type="button"><span class="button-icon">↺</span> Пример</button>
+        <button id="buildGraph" class="button button-primary" type="button"><span class="button-icon">⌕</span> Анализировать код</button>
+      </div>
+    </section>
+
+    <details class="source-drawer" id="sourceDrawer">
+      <summary><span class="drawer-icon">⌘</span><span><b>Исходный Python-код</b><small>Показать или изменить код текущей модели</small></span><span class="drawer-state">ОТКРЫТЬ РЕДАКТОР <i>⌄</i></span></summary>
+      <textarea id="sourceCode" spellcheck="false" placeholder="Вставь CadQuery Python или открой эту страницу из CADio Universal — код перенесётся автоматически."></textarea>
+    </details>
+
+    <div id="status" class="status status-idle" role="status" aria-live="polite"><span class="status-dot"></span><span>Подготавливаю статический анализ исходного кода…</span></div>
+
+    <section id="graphSection" class="hidden">
+      <div class="summary-strip" id="stats"></div>
+      <div class="workspace">
+        <!-- LEFT: operation browser -->
+        <aside class="panel tree-panel">
+          <div class="panel-heading tree-heading">
+            <div><div class="panel-kicker">01 / MODEL STRUCTURE</div><h2>Дерево построения</h2><p>Операции сгруппированы по инженерному смыслу</p></div>
+            <span class="count-chip" id="treeCount">—</span>
           </div>
-          <div id="tree" class="tree"></div>
+          <div class="tree-search-wrap"><span class="search-icon">⌕</span><input id="filter" type="search" placeholder="Найти операцию, профиль, переменную…" aria-label="Поиск по дереву"></div>
+          <div class="tree-switcher" role="group" aria-label="Режим отображения дерева">
+            <button type="button" class="active" id="treeModeCad" data-tree-mode="engineering">Инженерный вид</button>
+            <button type="button" id="treeModeAll" data-tree-mode="all">Все узлы</button>
+          </div>
+          <div class="tree-commands"><span id="treeModeHint">Профили · тела · булевы операции</span><div><button id="expandTree" type="button" title="Развернуть группы">Развернуть</button><button id="collapseTree" type="button" title="Свернуть группы">Свернуть</button></div></div>
+          <div id="tree" class="tree" role="tree" aria-label="Операции модели"></div>
+          <div class="tree-legend"><span><i class="legend-dot dot-profile"></i>Профиль</span><span><i class="legend-dot dot-solid"></i>Тело</span><span><i class="legend-dot dot-boolean"></i>Boolean</span><span><i class="legend-dot dot-modify"></i>Правка</span></div>
+          <div class="panel-footnote"><span class="footnote-icon">i</span><span>Наведение показывает паспорт. Нажатие закрепляет выбранный узел. Связи между операциями смотри в правой панели.</span></div>
+        </aside>
+
+        <!-- CENTER: actual model viewport -->
+        <section class="panel model-panel">
+          <div class="model-panel-head">
+            <div><div class="panel-kicker">02 / GEOMETRY VIEWPORT</div><h2>Геометрическая сцена</h2></div>
+            <div class="viewport-status" id="viewportState"><span class="viewport-state-dot"></span> ОЖИДАЕТ ПОСТРОЕНИЯ</div>
+          </div>
+          <div class="viewport-toolbar">
+            <div class="viewport-context"><span class="context-mark">◈</span><span>Итоговая модель</span><span class="context-separator">/</span><small>CadQuery · OpenCascade</small></div>
+            <div class="viewport-actions"><button id="viewFit" type="button" title="Вписать модель в окно" disabled>⤢ <span>Вписать</span></button><button id="viewReset" type="button" title="Сбросить ориентацию" disabled>↺ <span>Сброс</span></button></div>
+          </div>
+          <div class="viewport-stage" id="viewportStage">
+            <div id="viewport" class="viewport">
+              <div id="viewportPlaceholder" class="viewport-placeholder">
+                <div class="placeholder-art"><div class="cube-face cube-front"></div><div class="cube-face cube-top"></div><div class="cube-face cube-side"></div><span class="cube-axis axis-x">X</span><span class="cube-axis axis-y">Y</span><span class="cube-axis axis-z">Z</span></div>
+                <div class="placeholder-copy"><strong>Геометрическая сцена готова</strong><p>Сначала анализируй структуру без исполнения кода. Затем построй 3D-модель из реального B-Rep.</p><span>STL VIEWPORT · MILLIMETRES</span></div>
+              </div>
+            </div>
+            <div id="viewportOverlay" class="viewport-overlay hidden"></div>
+            <div id="faceHoverInfo" class="face-hover-info hidden"></div>
+            <div class="viewport-corner-label">ISO VIEW <span>·</span> MM</div>
+            <div class="viewport-hint" id="viewportHint">ЛКМ — вращение <b>·</b> колёсико — масштаб <b>·</b> отображается итоговое тело</div>
+          </div>
+          <div class="build-strip">
+            <label class="trust-control"><input id="trustCode" type="checkbox"><span class="custom-check"></span><span>Я доверяю этому Python-коду и разрешаю его локальное исполнение</span></label>
+            <button id="build3d" class="button button-build" type="button" disabled><span class="button-icon">▶</span> Построить 3D-модель</button>
+          </div>
+          <div id="brepMetrics" class="brep-metrics empty"><span>После построения здесь появятся реальные метрики тела, центр масс и объёмный тензор инерции.</span></div>
         </section>
-        <aside class="panel detail-panel">
-          <div class="section-title"><h2>Выбранный узел</h2><span id="selectedId">—</span></div>
-          <div id="details" class="details empty">Выбери операцию в дереве, чтобы увидеть её строку исходника, параметры и входящие/исходящие связи.</div>
+
+        <!-- RIGHT: engineering inspector -->
+        <aside class="panel inspector-panel">
+          <div class="inspector-heading">
+            <div><div class="panel-kicker">03 / ENGINEERING DATA</div><h2>Математический паспорт</h2><p id="selectedId">Выбери элемент дерева</p></div>
+            <span class="sigma-mark">Σ</span>
+          </div>
+          <div class="inspector-tabs"><span class="active">Параметры и формулы</span><span>Значения в мм</span></div>
+          <div id="details" class="details empty"><div class="inspector-welcome-icon">∑</div><strong>Выбери элемент конструкции</strong><p>Здесь появятся исходные параметры, уравнения, моменты инерции, чувствительность к размерам и связи выбранной операции.</p><div class="welcome-hint">НАВЕДИ НА УЗЕЛ СЛЕВА</div></div>
         </aside>
       </div>
-      <section class="panel warnings-panel">
-        <div class="section-title"><h2>Покрытие и ограничения</h2><span>что именно описывает граф</span></div>
-        <div id="coverage"></div>
-        <ul id="warnings"></ul>
+
+      <section id="missionPanel" class="panel mission-panel">
+        <div class="mission-head">
+          <div><div class="panel-kicker">04 / OPTIMIZATION OBJECTIVE</div><h2>Инженерное задание</h2><p>Опиши цель обычным языком. CADio проверит, какие требования поддерживаются, и только после отдельного подтверждения запустит оптимизацию.</p></div>
+          <div class="mission-symbol">I<sub>x</sub></div>
+        </div>
+        <div class="mission-layout">
+          <div class="mission-prompt-block">
+            <label for="missionPrompt">Промт оптимизации</label>
+            <textarea id="missionPrompt" rows="4" spellcheck="false">Максимизировать средний центральный момент инерции относительно оси Y, сохранить объём и внешние габариты, обеспечить минимальную толщину стенки 2 мм.</textarea>
+            <div class="mission-prompt-hint">Поддерживаемая цель: максимизация среднего центрального площадного момента инерции по выбранным сечениям. Указанная в тексте ось Ix/Iy/Iz имеет приоритет над осью по умолчанию. Ось изгиба не должна совпадать с нормалью к плоскости сечения. При включённой оптимизации размеров изменение объёма ограничивается заданным допуском. FEA, напряжения и прогиб пока не рассчитываются.</div>
+          </div>
+          <div class="mission-controls">
+            <div class="mission-control-grid">
+              <label>Ось по умолчанию<select id="missionAxis"><option value="X">X</option><option value="Y" selected>Y</option><option value="Z">Z</option></select></label>
+              <label>Плоскость сечения<select id="missionSectionAxis"><option value="">Авто по модели</option><option value="X">Нормаль X</option><option value="Y">Нормаль Y</option><option value="Z">Нормаль Z</option></select></label>
+              <label>Мин. стенка, мм<input id="missionMinWall" type="number" min="0" max="100" step="0.1" value="2.0"></label>
+              <label>Итерации<input id="missionSteps" type="number" min="1" max="500" step="1" value="80"></label>
+              <label>Повторные старты<input id="missionRestarts" type="number" min="1" max="10" step="1" value="3"></label>
+              <label>Макс. масштаб размера<input id="missionMaxSize" type="number" min="1.01" max="3" step="0.05" value="1.5"></label>
+              <label>Изменение объёма, %<input id="missionMaxVolume" type="number" min="0.01" max="25" step="0.1" value="5"></label>
+              <label>Сечения цели<input id="missionObjectiveStations" type="number" min="3" max="21" step="2" value="5"></label>
+            </div>
+            <div class="mission-toggles">
+              <label><input id="missionOptimizeSizes" type="checkbox" checked><span>Оптимизировать размеры профилей</span></label>
+              <label><input id="missionOptimizePositions" type="checkbox"><span>Оптимизировать положения вырезов</span></label>
+              <label><input id="missionOverrideWall" type="checkbox"><span>Переопределить толщину из промта</span></label>
+            </div>
+          </div>
+        </div>
+        <div class="mission-actions">
+          <div class="mission-actions-left"><button id="missionAnalyze" class="button button-quiet" type="button">Проверить задание</button><button id="missionOptimize" class="button button-primary" type="button">Запустить оптимизацию <span>↗</span></button></div>
+          <div id="missionStatus" class="mission-status">Сначала проверь задание. Для оптимизации потребуется подтверждение доверия к коду в панели построения 3D.</div>
+        </div>
+        <div id="missionResult" class="mission-result hidden"></div>
       </section>
+
+      <section id="topologyExplorer" class="panel topology-panel hidden">
+        <div class="panel-heading topology-heading"><div><div class="panel-kicker">05 / EXACT KERNEL TOPOLOGY</div><h2>Топология B-Rep</h2><p>Грани, рёбра и вершины, полученные из OpenCascade.</p></div><span class="kernel-badge">KERNEL DATA</span></div>
+        <div class="topology-tabs"><button type="button" class="active" data-topology-tab="faces">Поверхности <b id="faceCount">0</b></button><button type="button" data-topology-tab="edges">Рёбра <b id="edgeCount">0</b></button><button type="button" data-topology-tab="vertices">Вершины <b id="vertexCount">0</b></button></div>
+        <div class="topology-layout"><div id="topologyList" class="topology-list"></div><div id="topologyDetails" class="topology-details"><div class="topology-empty">Выбери элемент топологии, чтобы открыть его параметры.</div></div></div>
+        <p id="topologyNote" class="topology-note">Индексы — локальные номера элементов в текущей версии итоговой B-Rep-модели.</p>
+      </section>
+
+      <details class="coverage-panel">
+        <summary><span><b>Достоверность и ограничения анализа</b><small>Что вычислено точно, а что получено статически</small></span><span class="coverage-expand">ПОКАЗАТЬ <i>⌄</i></span></summary>
+        <div id="coverage"></div><ul id="warnings"></ul>
+      </details>
+      <div class="workspace-meta"><span id="graphMeta">—</span><span>Статическое дерево не является историей B-Rep. Python выполняется только после отдельного подтверждения.</span></div>
     </section>
-    <footer>CADio Construction Graph 1.0 · Источник истины — исходный Python-код. Это статическое дерево операций и зависимостей, а не восстановленная история OpenCascade B-Rep и не результат исполнения модели. Циклы показываются как шаблоны, ветви — как возможные пути. Геометрические проверки и оптимизация выполняются отдельно в CADio Universal.</footer>
+
+    <footer><span class="footer-brand">CADio <i>GEOMETRY WORKBENCH</i></span><span>Engineering inspection · Local processing · CadQuery / OpenCascade</span></footer>
   </main>
   <script src="/static/tree.js" defer></script>
 </body>

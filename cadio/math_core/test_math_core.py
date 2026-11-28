@@ -86,6 +86,11 @@ class GeometrySnapshotTests(unittest.TestCase):
         self.assertEqual(registry.features[0].index, 1)
         self.assertEqual(registry.by_id(2).profile_ids, ("p0",))
 
+    def test_07b_mapping_profile_ids_use_values(self):
+        feature = FakeFeature(index=5, profile_ids={"ast-call-object": 17})
+        registry = FeatureRegistry.from_features([feature])
+        self.assertEqual(registry.by_id(5).profile_ids, (17,))
+
     def test_08_rejects_duplicate_ids(self):
         with self.assertRaises(ValueError):
             FeatureRegistry.from_features([

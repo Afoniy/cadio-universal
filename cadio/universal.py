@@ -65,6 +65,7 @@ class CutFeature:
     profile_types: list[str]
     expression_span: tuple[int, int]
     line: int
+    column: int
     variable_chain: list[str]
     parameter_kind: str
     profile_calls: list[ast.Call] = field(default_factory=list, repr=False, compare=False)
@@ -80,11 +81,12 @@ class CutFeature:
             "section_axis": self.section_axis,
             "profile_types": list(self.profile_types),
             "line": self.line,
+            "column": self.column,
             "variable_chain": list(self.variable_chain),
             "parameter_kind": self.parameter_kind,
             "boolean_composition": self.boolean_tool,
             "profiles": [
-                {"profile_id": self.profile_ids.get(id(call)), "type": _method(call), "line": call.lineno}
+                {"profile_id": self.profile_ids.get(id(call)), "type": _method(call), "line": call.lineno, "column": call.col_offset}
                 for call in self.profile_calls
             ],
         }
@@ -113,32 +115,68 @@ def _parents(tree: ast.AST) -> dict[ast.AST, ast.AST]:
 
 
 def _assignments(tree: ast.AST, *, before: ast.AST | None = None) -> dict[str, ast.AST]:
-    """Resolve the latest assignments completed before a source expression."""
-    found: dict[str, ast.AST] = {}
-    nodes = sorted((n for n in ast.walk(tree) if isinstance(n, (ast.Assign, ast.AnnAssign))),
-                   key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)))
-    before_position = (
-        (before.lineno, before.col_offset) if before is not None else None
-    )
-    for node in nodes:
-        if before_position is not None:
-            end_position = (
-                getattr(node, "end_lineno", node.lineno),
-                getattr(node, "end_col_offset", node.col_offset),
-            )
-            # Do not use assignments whose statement contains or follows
-            # the operation being analyzed.
-            if end_position >= before_position:
-                continue
-        value = node.value
-        if value is None:
-            continue
-        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-        for target in targets:
-            if isinstance(target, ast.Name):
-                found[target.id] = value
-    return found
+    """Resolve visible assignments without leaking sibling lexical scopes.
 
+    Module assignments remain visible to functions; assignments inside the
+    lexical function containing ``before`` override them. Sibling functions,
+    nested classes and lambdas are never searched as if they shared locals.
+    Control-flow blocks remain conservatively flattened (static AST only).
+    """
+    scope_types = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    path = set()
+    cursor = before
+    while cursor is not None:
+        path.add(cursor)
+        cursor = parents.get(cursor)
+
+    scopes: list[ast.AST] = []
+    if isinstance(tree, ast.Module):
+        scopes.append(tree)
+        if before is not None:
+            chain = []
+            cursor = before
+            while cursor is not None and cursor is not tree:
+                if isinstance(cursor, scope_types):
+                    chain.append(cursor)
+                cursor = parents.get(cursor)
+            # Module globals first; the innermost lexical scope wins on name clashes.
+            scopes.extend(reversed(chain))
+    else:
+        scopes.append(tree)
+
+    found: dict[str, ast.AST] = {}
+    before_position = (before.lineno, before.col_offset) if before is not None else None
+    for scope in scopes:
+        scoped_nodes: list[ast.AST] = []
+        stack: list[ast.AST] = [scope]
+        while stack:
+            current = stack.pop()
+            scoped_nodes.append(current)
+            for child in ast.iter_child_nodes(current):
+                if isinstance(child, scope_types):
+                    continue
+                stack.append(child)
+        nodes = sorted(
+            (n for n in scoped_nodes if isinstance(n, (ast.Assign, ast.AnnAssign))),
+            key=lambda n: (getattr(n, "lineno", 0), getattr(n, "col_offset", 0)),
+        )
+        for node in nodes:
+            if before_position is not None and scope is scopes[-1]:
+                end_position = (
+                    getattr(node, "end_lineno", node.lineno),
+                    getattr(node, "end_col_offset", node.col_offset),
+                )
+                if end_position >= before_position:
+                    continue
+            value = node.value
+            if value is None:
+                continue
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    found[target.id] = value
+    return found
 
 def _resolve_calls(
     expr: ast.AST,
@@ -456,7 +494,7 @@ def extract_cut_features(source: str) -> list[CutFeature]:
             features.append(CutFeature(
                 index=len(features), operation=method, plane=plane,
                 section_axis=PLANE_NORMAL_AXIS[plane], profile_types=profile_types,
-                expression_span=_span(source, operand), line=node.lineno,
+                expression_span=_span(source, operand), line=node.lineno, column=node.col_offset,
                 variable_chain=names[:30], parameter_kind=kind,
                 profile_calls=profile_calls, profile_ids=profile_ids,
                 helper_call=helper_call, boolean_tool=boolean_tool,
@@ -494,7 +532,7 @@ def extract_cut_features(source: str) -> list[CutFeature]:
         features.append(CutFeature(
             index=len(features), operation=_method(node), plane=plane,
             section_axis=PLANE_NORMAL_AXIS[plane], profile_types=[_method(node)],
-            expression_span=_span(source, node), line=node.lineno,
+            expression_span=_span(source, node), line=node.lineno, column=node.col_offset,
             variable_chain=names[:30], parameter_kind="direct_hole",
             profile_calls=[node], profile_ids={id(node): pid},
         ))

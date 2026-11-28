@@ -82,7 +82,7 @@ class RegisteredFeature:
 
         profile_ids = _read(source, "profile_ids", ())
         if isinstance(profile_ids, Mapping):
-            profile_ids = tuple(profile_ids.keys())
+            profile_ids = tuple(profile_ids.values())
         else:
             profile_ids = _as_tuple(profile_ids)
 

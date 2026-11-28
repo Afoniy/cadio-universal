@@ -112,7 +112,10 @@ def command_optimize_cad(args) -> int:
         source, args.out, bending_axis=args.axis, section_axis=args.section_axis,
         min_wall_mm=args.min_wall, optimize_positions=args.optimize_positions,
         steps=args.steps, max_aspect_ratio=args.max_axis_scale,
-        objective_stations=args.stations, seed=args.seed, restarts=args.restarts,
+        objective_stations=args.stations, clearance_stations=args.clearance_stations,
+        optimize_sizes=args.optimize_sizes, max_size_scale=args.max_size_scale,
+        max_volume_change_percent=args.max_volume_change_percent,
+        seed=args.seed, restarts=args.restarts,
         require_single_solid=not args.allow_multiple_solids,
     )
     summary = {
@@ -162,6 +165,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--steps", type=int, default=80)
     p.add_argument("--max-axis-scale", type=float, default=2.0)
     p.add_argument("--stations", type=int, default=5)
+    p.add_argument("--clearance-stations", type=int, default=21)
+    p.add_argument("--optimize-sizes", action="store_true", help="Разрешить общий масштаб размера каждого распознанного профиля")
+    p.add_argument("--max-size-scale", type=float, default=1.5)
+    p.add_argument("--max-volume-change-percent", type=float, default=5.0)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--restarts", type=int, default=3, choices=range(1, 11))
     p.add_argument("--optimize-positions", action="store_true")

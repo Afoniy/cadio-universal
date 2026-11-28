@@ -93,6 +93,8 @@ python -m cadio inspect-cad model.py
 python -m cadio optimize-cad model.py --out runs\my_model --axis Y --section-axis X --min-wall 2 --steps 80 --max-axis-scale 1.8 --stations 5
 ```
 
+Для независимого изменения размеров профилей используй `--optimize-sizes`; допуски можно задать через `--max-size-scale`, `--max-volume-change-percent`, а число сечений проверки зазоров — через `--clearance-stations`. Пример: `python -m cadio optimize-cad model.py --out runs\my_model --axis Y --section-axis X --optimize-sizes --max-size-scale 1.5 --max-volume-change-percent 5 --clearance-stations 21`. По умолчанию CLI оставляет размерный режим выключенным и сохраняет площадь профиля.
+
 ## Тестирование
 
 В активном виртуальном окружении с установленными CadQuery, NumPy, SciPy, FastAPI и HTTPX:

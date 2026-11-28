@@ -64,6 +64,7 @@ def projected_adam(
     nfev = 0
     best_u = u.copy()
     best_value = float(fun(to_physical(u))); nfev += 1
+    current_value = best_value
     no_improve = 0
 
     for iteration in range(1, int(steps) + 1):
@@ -77,10 +78,10 @@ def projected_adam(
                 grad[j] = (fp - fm) / (up[j] - um[j])
             elif up[j] > u[j]:
                 fp = float(fun(to_physical(up))); nfev += 1
-                grad[j] = (fp - best_value) / (up[j] - u[j])
+                grad[j] = (fp - current_value) / (up[j] - u[j])
             elif um[j] < u[j]:
                 fm = float(fun(to_physical(um))); nfev += 1
-                grad[j] = (best_value - fm) / (u[j] - um[j])
+                grad[j] = (current_value - fm) / (u[j] - um[j])
 
         m = beta1 * m + (1.0 - beta1) * grad
         v = beta2 * v + (1.0 - beta2) * (grad * grad)
@@ -107,6 +108,7 @@ def projected_adam(
         u = accepted
         x = to_physical(u)
         value = float(fun(x)); nfev += 1
+        current_value = value
         if np.isfinite(value) and value < best_value - 1e-12:
             best_value = value
             best_u = u.copy()

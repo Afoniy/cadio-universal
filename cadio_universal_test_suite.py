@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import ast
 import math
 import tempfile
 import unittest
 
 import cadquery as cq
 
+from cadio.construction_graph import build_construction_graph
 from cadio.universal import (
+    _assignments,
     _execute,
+    _numeric,
     _parameterize,
     extract_cut_features,
     inspect_cut_features,
@@ -479,6 +483,87 @@ result=wp{call}
                 self.assertLess(abs(changed.Volume()/initial.Volume()-1), 5e-4)
 
 
+
+class SizeParameterizationTests(unittest.TestCase):
+    """Regression tests for isotropic profile-size optimization."""
+
+    def _assert_size_scale(self, source, expected_kind):
+        features = extract_cut_features(source)
+        self.assertEqual(len(features), 1)
+        self.assertIn(expected_kind, features[0].profile_types)
+
+        profile_ids = set(features[0].profile_ids.values())
+        self.assertEqual(len(profile_ids), 1)
+        pid = next(iter(profile_ids))
+
+        rewritten = _parameterize(
+            source, features, optimize_sizes=True
+        )
+
+        original = _execute(source)
+        scale = 1.2
+
+        scaled = _execute(rewritten, {
+            f"cadio_size_{pid}": math.log(scale),
+            f"cadio_aspect_{pid}": 0.0,
+        })
+
+        self.assertTrue(original.isValid())
+        self.assertTrue(scaled.isValid())
+        self.assertEqual(len(scaled.Solids()), 1)
+
+        base_volume = 100.0 * 80.0 * 60.0
+        removed_before = base_volume - original.Volume()
+        removed_after = base_volume - scaled.Volume()
+
+        self.assertGreater(removed_before, 0.0)
+        self.assertAlmostEqual(
+            removed_after / removed_before,
+            scale ** 2,
+            places=2,
+        )
+
+    def test_circle_radius_size_scale(self):
+        source = """import cadquery as cq
+base = cq.Workplane("XY").box(100, 80, 60)
+tool = cq.Workplane("XY").circle(8).extrude(61, both=True)
+result = base.cut(tool)
+"""
+        self._assert_size_scale(source, "circle")
+
+    def test_ellipse_both_radii_size_scale(self):
+        source = """import cadquery as cq
+base = cq.Workplane("XY").box(100, 80, 60)
+tool = cq.Workplane("XY").ellipse(12, 6).extrude(61, both=True)
+result = base.cut(tool)
+"""
+        self._assert_size_scale(source, "ellipse")
+
+    def test_rectangle_both_dimensions_size_scale(self):
+        source = """import cadquery as cq
+base = cq.Workplane("XY").box(100, 80, 60)
+tool = cq.Workplane("XY").rect(20, 10).extrude(61, both=True)
+result = base.cut(tool)
+"""
+        self._assert_size_scale(source, "rect")
+
+    def test_slot_length_and_width_size_scale(self):
+        source = """import cadquery as cq
+base = cq.Workplane("XY").box(100, 80, 60)
+tool = cq.Workplane("XY").slot2D(24, 8, 0).extrude(61, both=True)
+result = base.cut(tool)
+"""
+        self._assert_size_scale(source, "slot2D")
+
+    def test_direct_hole_diameter_size_scale(self):
+        source = """import cadquery as cq
+base = cq.Workplane("XY").box(100, 80, 60)
+wp = base.faces(">Z").workplane()
+result = wp.hole(16, 60)
+"""
+        self._assert_size_scale(source, "hole")
+
+
 class PromptAndCompatibilityTests(unittest.TestCase):
     def test_prompt_maps_axis_and_wall(self):
         task = interpret_universal_prompt(
@@ -770,6 +855,41 @@ result=base.cut(tool)
         self.assertTrue(job["result"]["report"]["valid_brep"])
         self.assertTrue(job["result"]["verification"]["minimum_wall_satisfied"])
 
+
+
+class ConstructionGraphRegressionTests(unittest.TestCase):
+    def test_same_line_cut_and_profile_calls_are_matched_by_ast_column(self):
+        source = """import cadquery as cq
+base = cq.Workplane('XY').box(80, 60, 40)
+tool_a = cq.Workplane('XY').circle(4).extrude(41, both=True); tool_b = cq.Workplane('XY').circle(6).extrude(41, both=True)
+result = base.cut(tool_a); result = result.cut(tool_b)
+"""
+        graph = build_construction_graph(source)
+        cuts = sorted(
+            (node for node in graph["nodes"] if node.get("kind") == "operation" and node.get("operation") == "cut"),
+            key=lambda node: node["column"],
+        )
+        self.assertEqual(len(cuts), 2)
+        self.assertEqual([node["cut_feature"]["index"] for node in cuts], [0, 1])
+        profiles = [node for node in graph["nodes"] if node.get("recognized_profile")]
+        self.assertEqual(len(profiles), 2)
+        self.assertEqual({node["profile_id"] for node in profiles}, {0, 1})
+
+    def test_nested_function_locals_do_not_shadow_module_assignments(self):
+        source = """import cadquery as cq
+radius = 8
+def make_tool():
+    radius = 20
+    return cq.Workplane('XY').circle(radius).extrude(50, both=True)
+tool = cq.Workplane('XY').circle(radius).extrude(50, both=True)
+"""
+        tree = ast.parse(source)
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef))
+        circles = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "circle"]
+        local_call = min(circles, key=lambda node: node.lineno)
+        module_call = max(circles, key=lambda node: node.lineno)
+        self.assertEqual(_numeric(local_call.args[0], _assignments(tree, before=local_call)), 20.0)
+        self.assertEqual(_numeric(module_call.args[0], _assignments(tree, before=module_call)), 8.0)
 
 
 if __name__ == "__main__":

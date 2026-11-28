@@ -281,9 +281,10 @@ def prepare_known_row(code: str, row_index: int | None) -> tuple[str, str | None
 
 
 def run_mesh(code_path: Path, stl_path: Path) -> dict[str, Any]:
+    face_mesh_path = stl_path.with_name(stl_path.stem + '.faces.json')
     with CAD_EXECUTION_LOCK:
         completed = subprocess.run(
-            [sys.executable, str(MESH_WORKER), str(code_path), str(stl_path)],
+            [sys.executable, str(MESH_WORKER), str(code_path), str(stl_path), str(face_mesh_path)],
             cwd=str(PROJECT_DIR), capture_output=True, text=True, timeout=120, check=False,
         )
     if completed.returncode != 0:
@@ -292,9 +293,26 @@ def run_mesh(code_path: Path, stl_path: Path) -> dict[str, Any]:
             detail=(completed.stderr or completed.stdout or "Не удалось построить CAD-модель.")[-3500:],
         )
     try:
-        return json.loads(completed.stdout)
+        try:
+            payload = json.loads(completed.stdout)
+            if not isinstance(payload, dict):
+                raise json.JSONDecodeError("JSON root is not an object", completed.stdout, 0)
+        except json.JSONDecodeError:
+            payload = None
+            for line in reversed(completed.stdout.splitlines()):
+                try:
+                    candidate = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(candidate, dict):
+                    payload = candidate
+                    break
+            if payload is None:
+                raise
+        payload["_face_mesh_path"] = str(face_mesh_path) if face_mesh_path.exists() else None
+        return payload
     except json.JSONDecodeError as exc:
-        raise HTTPException(status_code=500, detail="CAD worker вернул некорректный отчёт.") from exc
+        raise HTTPException(status_code=500, detail=("CAD worker returned invalid JSON report. " f"STDOUT: {completed.stdout[-1500:]!r}; " f"STDERR: {completed.stderr[-1500:]!r}")) from exc
 
 
 def run_agent(code_path: Path, output_dir: Path, request: OptimizeRequest, timeout: int = 360) -> dict[str, Any]:
@@ -527,7 +545,9 @@ def preview_model(body: PreviewRequest) -> dict[str, Any]:
     stl_path = session_dir / "preview.stl"
     code_path.write_text(body.code, encoding="utf-8")
     metrics = run_mesh(code_path, stl_path)
-    return {"session_id": session_id, "mesh_url": f"/runs/{session_id}/preview.stl", "metrics": metrics}
+    face_mesh_path = metrics.pop("_face_mesh_path", None)
+    return {"session_id": session_id, "mesh_url": f"/runs/{session_id}/preview.stl",
+            "face_mesh_url": as_run_url(face_mesh_path), "metrics": metrics}
 
 
 def _optimize_model_impl(body: OptimizeRequest) -> dict[str, Any]:
@@ -567,12 +587,16 @@ def _optimize_model_impl(body: OptimizeRequest) -> dict[str, Any]:
 
     after_stl = session_dir / "after.stl"
     after_metrics = run_mesh(optimized_model_path, after_stl)
+    before_face_mesh_path = before_metrics.pop('_face_mesh_path', None)
+    after_face_mesh_path = after_metrics.pop('_face_mesh_path', None)
     summary = report.get("summary") or {}
     verification = report.get("verification") or {}
     return {
         "session_id": session_id,
         "before_mesh_url": f"/runs/{session_id}/before.stl",
         "after_mesh_url": f"/runs/{session_id}/after.stl",
+        "before_face_mesh_url": as_run_url(before_face_mesh_path),
+        "after_face_mesh_url": as_run_url(after_face_mesh_path),
         "before_metrics": before_metrics,
         "after_metrics": after_metrics,
         "summary": summary,
@@ -817,6 +841,134 @@ def cadio_construction_graph(body: ConstructionGraphRequest) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+@app.post("/api/cadio/feature-parameter")
+def cadio_feature_parameter(body: dict[str, Any]) -> dict[str, Any]:
+    """Edit numeric literals in a recognized cut-profile call; never executes model code."""
+    source = body.get("code")
+    edits = body.get("edits")
+    if not isinstance(source, str) or not source.strip() or len(source) > 200_000:
+        raise HTTPException(status_code=422, detail="Передан пустой или слишком большой исходный код.")
+    if not isinstance(edits, list) or not edits or len(edits) > 8:
+        raise HTTPException(status_code=422, detail="Нужно передать от 1 до 8 изменений параметров.")
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        raise HTTPException(status_code=422, detail=f"Синтаксическая ошибка Python в строке {exc.lineno}: {exc.msg}") from exc
+    try:
+        from cadio.universal import extract_cut_features
+        features = extract_cut_features(source)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Не удалось проверить принадлежность профиля к cut-feature: {type(exc).__name__}: {exc}") from exc
+
+    permitted = set()
+    for feature in features:
+        for call in feature.profile_calls:
+            if isinstance(call.func, ast.Attribute):
+                method = call.func.attr
+                permitted.add((call.lineno, call.col_offset, method, ast.dump(call, include_attributes=False)))
+
+    allowed_arguments = {
+        "circle": {0}, "rect": {0, 1}, "ellipse": {0, 1}, "slot2D": {0, 1},
+        "hole": {0, 1}, "cboreHole": {0, 1, 2, 3}, "cskHole": {0, 1, 2, 3},
+    }
+    lines = source.splitlines(keepends=True)
+    offsets = []
+    cursor = 0
+    for line_text in lines:
+        offsets.append(cursor)
+        cursor += len(line_text)
+
+    def absolute_offset(line_number: int, byte_column: int) -> int:
+        line_text = lines[line_number - 1]
+        char_column = len(line_text.encode("utf-8")[:byte_column].decode("utf-8"))
+        return offsets[line_number - 1] + char_column
+
+    replacements = []
+    used_spans = set()
+    edited_calls = {}
+    for edit in edits:
+        try:
+            line_number = int(edit.get("line"))
+            method = str(edit.get("method"))
+            argument_index = int(edit.get("argument_index"))
+            new_value = edit.get("value")
+            snippet = " ".join(str(edit.get("snippet", "")).split())
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail="Некорректное описание редактируемого параметра.") from exc
+        if method not in allowed_arguments or argument_index not in allowed_arguments[method]:
+            raise HTTPException(status_code=422, detail=f"Изменение аргумента {argument_index} операции {method} не разрешено.")
+        if isinstance(new_value, bool) or not isinstance(new_value, (int, float)):
+            raise HTTPException(status_code=422, detail="Новое значение должно быть числом.")
+        numeric_value = float(new_value)
+        if numeric_value != numeric_value or abs(numeric_value) == float("inf") or not (0.001 <= numeric_value <= 100_000):
+            raise HTTPException(status_code=422, detail="Новое значение должно быть в диапазоне 0.001–100000.")
+
+        candidates = []
+        for call in ast.walk(tree):
+            if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+                continue
+            if call.lineno != line_number or call.func.attr != method:
+                continue
+            source_segment = ast.get_source_segment(source, call) or ""
+            if " ".join(source_segment.split()) != snippet:
+                continue
+            signature = (call.lineno, call.col_offset, method, ast.dump(call, include_attributes=False))
+            if signature in permitted:
+                candidates.append(call)
+        if len(candidates) != 1:
+            raise HTTPException(status_code=422, detail=f"Не удалось однозначно связать строку {line_number} с распознанным профилем cut. Изменение не применено.")
+        call = candidates[0]
+        call_key = (call.lineno, call.col_offset, method)
+        if call_key not in edited_calls:
+            current_values = {}
+            for index, argument in enumerate(call.args):
+                try:
+                    value = ast.literal_eval(argument)
+                    current_values[index] = float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+                except Exception:
+                    current_values[index] = None
+            edited_calls[call_key] = {"method": method, "values": current_values}
+        if argument_index >= len(call.args):
+            raise HTTPException(status_code=422, detail=f"У операции {method} отсутствует позиционный аргумент {argument_index}.")
+        target = call.args[argument_index]
+        try:
+            old_value = ast.literal_eval(target)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail="Можно редактировать только числовой литерал. Переменные и выражения нужно менять в исходном коде вручную.") from exc
+        if isinstance(old_value, bool) or not isinstance(old_value, (int, float)):
+            raise HTTPException(status_code=422, detail="Выбранный аргумент не является числовым литералом.")
+        start = absolute_offset(target.lineno, target.col_offset)
+        end = absolute_offset(target.end_lineno, target.end_col_offset)
+        if (start, end) in used_spans:
+            raise HTTPException(status_code=422, detail="Один параметр указан для изменения дважды.")
+        used_spans.add((start, end))
+        replacements.append((start, end, repr(numeric_value)))
+        edited_calls[call_key]["values"][argument_index] = numeric_value
+
+    for edited in edited_calls.values():
+        values = edited["values"]
+        method = edited["method"]
+        if method == "slot2D" and values.get(0) is not None and values.get(1) is not None and values[0] < values[1]:
+            raise HTTPException(status_code=422, detail="Для slot2D полная длина должна быть не меньше ширины.")
+        if method == "cboreHole" and values.get(0) is not None and values.get(1) is not None and values[1] <= values[0]:
+            raise HTTPException(status_code=422, detail="Диаметр цековки должен быть больше диаметра отверстия.")
+        if method == "cskHole":
+            if values.get(0) is not None and values.get(1) is not None and values[1] <= values[0]:
+                raise HTTPException(status_code=422, detail="Диаметр зенковки должен быть больше диаметра отверстия.")
+            if values.get(2) is not None and not (0.001 < values[2] < 180):
+                raise HTTPException(status_code=422, detail="Угол зенковки должен находиться между 0 и 180 градусами.")
+
+    updated = source
+    for start, end, replacement in sorted(replacements, key=lambda row: row[0], reverse=True):
+        updated = updated[:start] + replacement + updated[end:]
+    try:
+        ast.parse(updated)
+    except SyntaxError as exc:
+        raise HTTPException(status_code=422, detail=f"Изменение нарушило синтаксис Python: строка {exc.lineno}: {exc.msg}") from exc
+    return {"code": updated, "edit_count": len(replacements),
+            "note": "Изменены только числовые литералы распознанных cut-профилей. Python-код не исполнялся; для обновления геометрии требуется новое явное подтверждение и перестроение."}
+
+
 @app.post("/api/cadio/universal/analyze")
 def cadio_universal_analyze(body: UniversalAnalyzeRequest) -> dict[str, Any]:
     return _universal_task_and_analysis(body.code, body.prompt, body.bending_axis, body.section_axis)
@@ -842,9 +994,24 @@ def _run_universal_optimization(body: UniversalOptimizeRequest, plan: dict[str, 
             restarts=body.restarts,
             require_single_solid=body.require_single_solid,
         )
+    # CADIO_FACE_PICK_OPTIMIZED_RESULT_V1: generate a pickable face mesh for best.py.
+    preview_metrics = None
+    preview_face_mesh_url = None
+    best_source_path = session_dir / "best.py"
+    if best_source_path.exists():
+        try:
+            preview_metrics = run_mesh(best_source_path, session_dir / "best_pick.stl")
+            preview_face_mesh_url = as_run_url(preview_metrics.pop("_face_mesh_path", None))
+        except Exception as exc:
+            logger.warning("Could not build selectable face mesh for optimized model %s: %s", session_id, exc)
+            preview_metrics = None
+            preview_face_mesh_url = None
+
     return {
         "session_id": session_id,
         "report": report,
+        "after_metrics": preview_metrics,
+        "after_face_mesh_url": preview_face_mesh_url,
         "before_mesh_url": f"/runs/{session_id}/initial.stl",
         "after_mesh_url": f"/runs/{session_id}/best.stl",
         "files": {name: f"/runs/{session_id}/{name}" for name in

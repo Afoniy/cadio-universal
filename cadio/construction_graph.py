@@ -206,6 +206,8 @@ class _GraphBuilder:
                 parent_id=parent_id, kind="operation", category=category,
                 operation=method, label=f"{method}()" if method else path,
                 line=line, end_line=getattr(expr, "end_lineno", line),
+                column=getattr(expr, "col_offset", -1),
+                end_column=getattr(expr, "end_col_offset", -1),
                 snippet=_unparse(expr, self.source, 280), call_path=path,
                 arguments=args, keywords=keywords, description=description,
                 is_cadquery=is_cad, recognized_cut_feature=False,
@@ -554,31 +556,43 @@ class _GraphBuilder:
     def _annotate_cut_features(self) -> None:
         self.cut_features: list[dict[str, Any]] = []
         try:
-            # Reuse CADio's existing recognizer where it is importable. The call
-            # is AST-only; no model code is run here.
+            # Reuse CADio's AST-only recognizer; no model code is executed.
             from .universal import extract_cut_features
             features = extract_cut_features(self.source)
         except Exception as exc:
             self.warnings.append(f"Классификатор cut-профилей недоступен: {type(exc).__name__}: {exc}")
             return
-        index: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
+
+        index: dict[tuple[int, int, str], list[dict[str, Any]]] = defaultdict(list)
         for node in self.nodes:
             if node.get("kind") == "operation":
-                index[(node["line"], node.get("operation", ""))].append(node)
+                key = (int(node.get("line", 0)), int(node.get("column", -1)), str(node.get("operation", "")))
+                index[key].append(node)
+
         for feature in features:
             record = feature.public()
             self.cut_features.append(record)
-            for cut in index.get((int(record.get("line", 0)), str(record.get("operation", ""))), []):
+            cut_key = (int(record.get("line", 0)), int(record.get("column", -1)), str(record.get("operation", "")))
+            matched_cut_nodes = index.get(cut_key, [])
+            if not matched_cut_nodes:
+                self.warnings.append(
+                    f"Не удалось точно сопоставить {record.get('operation')} в строке {record.get('line')} с узлом AST."
+                )
+            for cut in matched_cut_nodes:
                 cut["recognized_cut_feature"] = True
                 cut["cut_feature"] = record
-            matched_cut_nodes = index.get((int(record.get("line", 0)), str(record.get("operation", ""))), [])
+
             for profile in record.get("profiles", []):
-                for profile_node in index.get((int(profile.get("line", 0)), str(profile.get("type", ""))), []):
+                profile_key = (
+                    int(profile.get("line", 0)),
+                    int(profile.get("column", -1)),
+                    str(profile.get("type", "")),
+                )
+                for profile_node in index.get(profile_key, []):
                     profile_node["recognized_profile"] = True
                     profile_node["profile_id"] = profile.get("profile_id")
                     for cut_node in matched_cut_nodes:
                         self.add_edge(profile_node["id"], cut_node["id"], "cut_profile", "распознанный профиль этого выреза")
-
     def _connect_data_lineage(self) -> None:
         # Every dependency edge remains explicit. Add a reverse "feeds" edge is
         # intentionally omitted to keep the graph a directed acyclic data flow.
