@@ -1102,13 +1102,81 @@ def _execute(code: str, params: dict[str, float] | None = None):
     return obj
 
 
-def _wire_distance(wire_a, wire_b) -> float:
-    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
-    dist = BRepExtrema_DistShapeShape(wire_a.wrapped, wire_b.wrapped)
-    dist.Perform()
-    if not dist.IsDone():
-        raise ValueError("OpenCascade не смог вычислить минимальный зазор между контурами.")
-    return float(dist.Value())
+def _wire_distance(wire_a, wire_b, *, deflection_mm: float = 0.02) -> float:
+    """Return a conservative lower bound for the distance between two planar wires.
+
+    OpenCascade's exact BRepExtrema distance on section wires can be extremely
+    slow for otherwise simple circle/rectangle contours. Approximate each edge
+    by a quasi-uniform-deflection polyline, compute the exact minimum distance
+    between the resulting line segments, then subtract twice the curve
+    deflection. The subtraction makes the returned value a conservative lower
+    bound (rather than an optimistic estimate) for the original curves.
+    """
+    import numpy as np
+
+    def segments(wire):
+        result = []
+        for edge in wire.Edges():
+            points, _ = edge.sample(float(deflection_mm))
+            coords = [np.asarray((float(p.x), float(p.y), float(p.z)), dtype=float)
+                      for p in points]
+            if edge.IsClosed() and len(coords) > 1:
+                coords.append(coords[0])
+            if len(coords) < 2:
+                vertices = edge.Vertices()
+                coords = [np.asarray((float(v.Center().x), float(v.Center().y), float(v.Center().z)), dtype=float)
+                          for v in vertices]
+            result.extend((coords[i], coords[i + 1]) for i in range(len(coords) - 1))
+        if not result:
+            raise ValueError("Не удалось дискретизировать контур для проверки зазора.")
+        return result
+
+    seg_a = segments(wire_a)
+    seg_b = segments(wire_b)
+
+    def segment_distance(p0, p1, q0, q1):
+        # Closest points between two finite 3-D segments (Ericson, robust
+        # handling of parallel and degenerate segments).
+        u = p1 - p0
+        v = q1 - q0
+        w = p0 - q0
+        a = float(np.dot(u, u))
+        b = float(np.dot(u, v))
+        c = float(np.dot(v, v))
+        d = float(np.dot(u, w))
+        e = float(np.dot(v, w))
+        eps = 1e-14
+        if a <= eps and c <= eps:
+            return float(np.linalg.norm(p0 - q0))
+        if a <= eps:
+            t = min(1.0, max(0.0, e / c))
+            return float(np.linalg.norm(p0 - (q0 + t * v)))
+        if c <= eps:
+            s = min(1.0, max(0.0, -d / a))
+            return float(np.linalg.norm((p0 + s * u) - q0))
+        denom = a * c - b * b
+        s = 0.0 if denom <= eps else min(1.0, max(0.0, (b * e - c * d) / denom))
+        t = (b * s + e) / c
+        if t < 0.0:
+            t = 0.0
+            s = min(1.0, max(0.0, -d / a))
+        elif t > 1.0:
+            t = 1.0
+            s = min(1.0, max(0.0, (b - d) / a))
+        return float(np.linalg.norm((p0 + s * u) - (q0 + t * v)))
+
+    best = math.inf
+    for p0, p1 in seg_a:
+        for q0, q1 in seg_b:
+            distance = segment_distance(p0, p1, q0, q1)
+            if distance < best:
+                best = distance
+                if best <= 1e-12:
+                    return 0.0
+    # Each approximated curve is within deflection_mm of the source curve.
+    # Subtract both errors so the clearance check can never overstate wall
+    # thickness because of tessellation.
+    return max(0.0, float(best) - 2.0 * float(deflection_mm))
 
 
 def _classify_section_wires(wires):
@@ -1357,10 +1425,41 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
     if len(profile_ids) > max_profile_parameters:
         raise ValueError(f"Обнаружено {len(profile_ids)} независимых профилей; текущий лимит {max_profile_parameters}. Разбей модель на несколько задач или увеличь лимит осознанно.")
 
+    diagnostics = {
+        "execute_calls": 0,
+        "execute_seconds": 0.0,
+        "section_calls": 0,
+        "section_seconds": 0.0,
+        "evaluate_calls": 0,
+        "cache_hits": 0,
+        "optimizer_seconds": 0.0,
+        "export_seconds": 0.0,
+    }
+
+    def timed_execute(code, params=None):
+        diagnostics["execute_calls"] += 1
+        t = time.perf_counter()
+        try:
+            return _execute(code, params)
+        finally:
+            diagnostics["execute_seconds"] += time.perf_counter() - t
+
+    def timed_section(shape):
+        diagnostics["section_calls"] += 1
+        t = time.perf_counter()
+        try:
+            return _section_measure(
+                shape, section_axis, bending_axis,
+                stations=objective_stations,
+                clearance_stations=clearance_stations,
+            )
+        finally:
+            diagnostics["section_seconds"] += time.perf_counter() - t
+
     # Fail early during static rewrite validation. No Python model execution is
     # performed before the user calls this optimizer explicitly.
     parameterized = _parameterize(source, features, optimize_positions=optimize_positions, optimize_sizes=optimize_sizes)
-    original_shape = _execute(source)
+    original_shape = timed_execute(source)
     solid_count = len(original_shape.Solids())
     if require_single_solid and solid_count != 1:
         raise ValueError(f"Исходная модель должна содержать одно твёрдое тело; получено {solid_count}.")
@@ -1372,8 +1471,7 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
     original_volume = float(original_shape.Volume())
     if not math.isfinite(original_volume) or original_volume <= 0:
         raise ValueError("Исходная модель имеет некорректный объём.")
-    initial_inertia, initial_sections, initial_clearance = _section_measure(
-        original_shape, section_axis, bending_axis, stations=objective_stations, clearance_stations=clearance_stations)
+    initial_inertia, initial_sections, initial_clearance = timed_section(original_shape)
     if min_wall_mm > 0:
         if initial_clearance is None:
             raise ValueError("Не удалось подтвердить минимальный зазор в выбранных сечениях; условие толщины стенки нельзя считать выполненным.")
@@ -1441,14 +1539,16 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
 
     def evaluate(x: np.ndarray) -> tuple[float, dict[str, Any] | None]:
         nonlocal evaluations
+        diagnostics["evaluate_calls"] += 1
         candidate_x = np.asarray(x, dtype=float)
         key = tuple(np.round(candidate_x, 10).tolist())
         if key in cache:
+            diagnostics["cache_hits"] += 1
             return cache[key]
         evaluations += 1
         params, profile_rows, position_rows = decode(candidate_x)
         try:
-            candidate = _execute(parameterized, params)
+            candidate = timed_execute(parameterized, params)
             if require_single_solid and len(candidate.Solids()) != 1:
                 raise ValueError("Оптимизация разделила деталь на несколько тел.")
             bbox = _bbox_tuple(candidate)
@@ -1459,8 +1559,7 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
             volume_error = abs(volume - original_volume) / max(abs(original_volume), 1.0)
             if volume_error > effective_volume_tolerance:
                 raise ValueError(f"Изменился объём материала на {volume_error * 100:.6g}% (допуск {effective_volume_tolerance * 100:.6g}%).")
-            inertia, section_records, clearance = _section_measure(
-                candidate, section_axis, bending_axis, stations=objective_stations, clearance_stations=clearance_stations)
+            inertia, section_records, clearance = timed_section(candidate)
             if min_wall_mm > 0 and clearance is None:
                 raise ValueError("Не удалось подтвердить минимальный зазор в выбранных сечениях.")
             if clearance is None:
@@ -1496,6 +1595,7 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
     per_start_maxfun = max(1, (maxfun - 1) // restarts)
     optimizer_runs = []
 
+    optimizer_started = time.perf_counter()
     for run_index in range(restarts):
         if run_index == 0:
             start_x = np.asarray(x0, dtype=float)
@@ -1525,6 +1625,8 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
             "start_loss": float(objective(start_x)),
             "end_loss": float(objective(np.asarray(opt_run.x, dtype=float))),
         })
+
+    diagnostics["optimizer_seconds"] = time.perf_counter() - optimizer_started
 
     feasible = [
         (value[0], value[1])
@@ -1571,8 +1673,8 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
         best_source = best_source[:start] + replacement + best_source[end:]
     compile(best_source, str(out / "best.py"), "exec")
     (out / "best.py").write_text(best_source, encoding="utf-8")
-    best_shape = _execute(parameterized, best_params)
-    best_inertia, best_sections, best_clearance = _section_measure(best_shape, section_axis, bending_axis, stations=objective_stations, clearance_stations=clearance_stations)
+    best_shape = timed_execute(parameterized, best_params)
+    best_inertia, best_sections, best_clearance = timed_section(best_shape)
     best_volume = float(best_shape.Volume())
     best_volume_error = abs(best_volume - original_volume) / max(abs(original_volume), 1.0)
     if best_volume_error > effective_volume_tolerance:
@@ -1588,10 +1690,12 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
     if not best_shape.isValid():
         raise RuntimeError("Финальная CAD-модель не прошла проверку B-Rep.")
 
+    export_started = time.perf_counter()
     cq.exporters.export(original_shape, str(out / "initial.step"))
     cq.exporters.export(best_shape, str(out / "best.step"))
     cq.exporters.export(original_shape, str(out / "initial.stl"))
     cq.exporters.export(best_shape, str(out / "best.stl"))
+    diagnostics["export_seconds"] = time.perf_counter() - export_started
     with (out / "history.csv").open("w", newline="", encoding="utf-8") as f:
         flat_rows = []
         for item in history:
@@ -1652,6 +1756,18 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
             "cut_operations": len(features),
         },
         "runtime_seconds": time.perf_counter() - started,
+        "diagnostics": {
+            **diagnostics,
+            "unique_evaluations": int(evaluations),
+            "average_execute_seconds": (
+                diagnostics["execute_seconds"] / diagnostics["execute_calls"]
+                if diagnostics["execute_calls"] else 0.0
+            ),
+            "average_section_seconds": (
+                diagnostics["section_seconds"] / diagnostics["section_calls"]
+                if diagnostics["section_calls"] else 0.0
+            ),
+        },
         "outputs": {name: str(out / name) for name in
                     ("initial.py", "best.py", "initial.step", "best.step", "initial.stl", "best.stl", "history.csv")},
         "engineering_note": "Оптимизируется средний центральный момент инерции по нескольким сечениям. Это геометрический proxy; нагрузки, напряжения, прогиб, устойчивость и усталость не рассчитываются.",
@@ -1677,6 +1793,8 @@ def interpret_universal_prompt(prompt: str, default_axis: str = "X") -> dict[str
     warnings: list[str] = []
 
     axis_mentions = set(re.findall(r"\bi\s*_?\s*([xyz])\b", low))
+    machine_objective = bool(re.search(r"\bmaximi[sz]e_i_?[xyz]\b", low))
+    axis_mentions.update(re.findall(r"\bmaximi[sz]e_i_?([xyz])\b", low))
     for match in re.finditer(r"(?:ось|axis)\s*([xyz])\b|(?:по|относительно)\s+(?:горизонтальной\s+)?оси\s+([xyz])\b", low):
         axis_mentions.update(x for x in match.groups() if x)
     if len(axis_mentions) > 1:
@@ -1691,6 +1809,7 @@ def interpret_universal_prompt(prompt: str, default_axis: str = "X") -> dict[str
         r"(?:минимизир\w*|уменьш\w*|сниз\w*|reduce|minimi[sz]e)[^.!?\n]{0,80}(?:момент\w*\s+инерци|\bi\s*_?[xyz]\b|изгибн\w*\s+жестк)", low))
     asks_maximize_inertia = bool(re.search(
         r"(?:максимизир\w*|увелич\w*|повыс\w*|улучш\w*|maximi[sz]e|increase|improv\w*)[^.!?\n]{0,100}(?:момент\w*\s+инерци|\bi\s*_?[xyz]\b|изгибн\w*\s+жестк|bending\s+stiffness)", low))
+    asks_maximize_inertia = asks_maximize_inertia or machine_objective
     mentions_inertia_or_stiffness = bool(re.search(r"момент\w*\s+инерци|\bi\s*_?[xyz]\b|изгибн\w*\s+жестк|bending\s+stiffness", low))
     if asks_minimize_inertia:
         unsupported.append("Текущая универсальная геометрическая цель поддерживает максимизацию, а не минимизацию момента инерции.")
@@ -1703,8 +1822,12 @@ def interpret_universal_prompt(prompt: str, default_axis: str = "X") -> dict[str
 
     if re.search(r"напряжен|stress|деформац|прогиб|deflection|buckling|устойчивост|усталост|fatigue|коэффициент\s+запаса|safety\s+factor|fea", low):
         unsupported.append("Запрошен расчёт прочности/FEA (напряжения, прогиб, устойчивость или усталость); в CADio нет подключённого решателя FEA.")
-    if re.search(r"(?:измен|мен|увелич|уменьш|оптимизир)[^.!?\n]{0,70}(?:внешн\w*\s+(?:габарит|контур|размер)|длин\w*\s+(?:детал|балк)|внешн\w*\s+форм)", low):
-        unsupported.append("Запрошено изменение внешней формы, габаритов или длины; универсальное ядро меняет только распознанные профили cut-инструментов.")
+    outer_change = re.search(r"(?:измен|мен|увелич|уменьш|оптимизир)[^.!?\n]{0,70}(?:внешн\w*\s+(?:габарит|контур|размер)|длин\w*\s+(?:детал|балк)|внешн\w*\s+форм)", low)
+    if outer_change:
+        context = low[max(0, outer_change.start() - 24):outer_change.end()]
+        preserved = bool(re.search(r"(?:\u043d\u0435\s+(?:\u043c\u0435\u043d\w*|\u0438\u0437\u043c\u0435\u043d\w*|\u0442\u0440\u043e\u0433\w*)|\u0441\u043e\u0445\u0440\u0430\u043d\w*|\u043e\u0441\u0442\u0430\u0432\w*\s+\u0431\u0435\u0437\s+\u0438\u0437\u043c\u0435\u043d\w*)", context))
+        if not preserved:
+            unsupported.append("Запрошено изменение внешней формы, габаритов или длины; универсальное ядро меняет только распознанные профили cut-инструментов.")
     if re.search(r"(?:измен|мен|увелич|уменьш|добав|удал)[^.!?\n]{0,60}(?:количеств\w*\s+(?:отверст|полост)|числ\w*\s+(?:отверст|полост))", low):
         unsupported.append("Изменение количества отверстий/полостей не входит в текущую параметризацию; число операций остаётся фиксированным.")
     if re.search(r"(?:измен|разрешить|допустить|менять)[^.!?\n]{0,60}(?:массу|объ[её]м|количеств\w*\s+материал)", low):

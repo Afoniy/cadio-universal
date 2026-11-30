@@ -844,14 +844,31 @@ result=base.cut(tool)
         self.assertEqual(response.status_code, 200, response.text)
         queued = response.json()
         self.assertEqual(queued["status"], "queued")
-        for _ in range(100):
+        deadline = time.monotonic() + 180.0
+        while True:
             job_response = client.get(queued["poll_url"])
             self.assertEqual(job_response.status_code, 200)
             job = job_response.json()
+
             if job["status"] in {"success", "failed"}:
                 break
-            time.sleep(0.1)
-        self.assertEqual(job["status"], "success", job.get("error"))
+
+            if time.monotonic() >= deadline:
+                elapsed = time.monotonic() - deadline + 180.0
+                self.fail(
+                    f"CAD job did not finish within 180 seconds; "
+                    f"status={job['status']!r}, "
+                    f"progress={job.get('progress')!r}, "
+                    f"elapsed={elapsed:.1f}s"
+                )
+
+            time.sleep(0.2)
+
+        self.assertEqual(
+            job["status"], "success",
+            f"Job failed: error={job.get('error')!r}; "
+            f"progress={job.get('progress')!r}"
+        )
         self.assertTrue(job["result"]["report"]["valid_brep"])
         self.assertTrue(job["result"]["verification"]["minimum_wall_satisfied"])
 

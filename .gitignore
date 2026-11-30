@@ -40,3 +40,11 @@ payload/
 *.log
 *.tmp
 CADIO_INTEGRATION_DIAGNOSTIC.txt
+_nextgen_package/
+complex_reducer.step
+complex_reducer.stl
+
+# Local repair and diagnostic artifacts
+_cadio_repair_backups/
+/test_prompt_parser_fix.py
+/test_prompt_utf8.py

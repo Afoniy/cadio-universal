@@ -791,7 +791,15 @@ def benchmark_rows(body: BenchmarkRequest) -> dict[str, Any]:
 
 @app.get("/cadio")
 def cadio_workspace() -> FileResponse:
+    """Основной интерфейс CADio — универсальный оптимизатор вырезов."""
+    return FileResponse(STATIC_DIR / "universal.html")
+
+
+@app.get("/cadio/classic")
+def cadio_classic_workspace() -> FileResponse:
+    """Старый оптимизатор балочных моделей, оставленный для совместимости."""
     return FileResponse(STATIC_DIR / "cadio.html")
+
 
 
 @app.get("/cadio/tree")
@@ -822,6 +830,7 @@ def _universal_task_and_analysis(code: str, prompt: str, bending_axis: str, sect
         reasons.append("Обнаружено несколько плоскостей эскиза. Выбери section_axis явно.")
     if selected_section_axis and task.get("bending_axis") == selected_section_axis:
         reasons.append("Ось изгиба не может совпадать с осью нормали к выбранному сечению.")
+    reasons = list(dict.fromkeys(reasons))
     return {
         "cadio_version": "0.5.1",
         "preflight": preflight,
