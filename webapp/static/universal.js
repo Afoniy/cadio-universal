@@ -133,7 +133,11 @@ $('optimize').addEventListener('click', async()=>{
       job=await api(queued.poll_url);
       if(job.status==='success') break;
       if(job.status==='failed') throw new Error(job.error || 'CAD-задача завершилась ошибкой.');
-      status(`Задача ${job.status}: ${job.progress || 'Обработка…'}`);
+      const elapsedSeconds = Math.floor((Date.now() - pollStarted) / 1000);
+      const elapsedLabel = elapsedSeconds >= 60
+        ? `${Math.floor(elapsedSeconds / 60)} мин ${elapsedSeconds % 60} с`
+        : `${elapsedSeconds} с`;
+      status(`${job.progress || 'Обработка…'} · прошло ${elapsedLabel}`);
     }
     const data=job.result;
     if(!data) throw new Error('Задача завершилась без отчёта.');

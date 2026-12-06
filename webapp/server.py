@@ -156,7 +156,7 @@ class UniversalOptimizeRequest(UniversalAnalyzeRequest):
     objective_stations: int = Field(default=5, ge=3, le=21)
     optimize_sizes: bool = True
     max_size_scale: float = Field(default=1.5, gt=1.0, le=3.0)
-    max_volume_change_percent: float = Field(default=5.0, gt=0.0, le=25.0)
+    max_volume_change_percent: float = Field(default=0.0, ge=0.0, le=25.0)
     clearance_stations: int = Field(default=21, ge=3, le=101)
     seed: int = Field(default=42, ge=0, le=2_000_000_000)
     restarts: int = Field(default=3, ge=1, le=10)
@@ -983,8 +983,67 @@ def cadio_universal_analyze(body: UniversalAnalyzeRequest) -> dict[str, Any]:
     return _universal_task_and_analysis(body.code, body.prompt, body.bending_axis, body.section_axis)
 
 
-def _run_universal_optimization(body: UniversalOptimizeRequest, plan: dict[str, Any], session_id: str) -> dict[str, Any]:
+def _run_universal_optimization(
+    body: UniversalOptimizeRequest,
+    plan: dict[str, Any],
+    session_id: str,
+    job_id: str | None = None,
+) -> dict[str, Any]:
     session_dir = RUNS_DIR / session_id
+
+    def update_progress(event: dict[str, Any]) -> None:
+        phase = event.get("phase", "")
+        evaluations = int(event.get("evaluations", 0) or 0)
+        budget = int(event.get("evaluation_budget", 0) or 0)
+        if phase == "baseline_started":
+            message = "Проверяю исходную B-Rep, объём, габариты и начальные сечения."
+        elif phase == "baseline_complete":
+            message = "Исходная модель проверена; запускаю поиск параметров профилей."
+        elif phase == "search_started":
+            message = (
+                f"Поиск запущен: {event.get('profile_count', 0)} профилей, "
+                f"{event.get('variable_count', 0)} переменных, бюджет до {budget} кандидатов."
+            )
+        elif phase == "optimizer_run":
+            message = (
+                f"Оптимизатор: перезапуск {event.get('run_index', 0)}/"
+                f"{event.get('restart_count', 0)}; проверено кандидатов {evaluations}/{budget}."
+            )
+        elif phase == "candidate_started":
+            message = (
+                f"Строю CAD-кандидат {evaluations}/{budget}: "
+                f"перестроение модели и проверка B-Rep/зазоров."
+            )
+        elif phase == "candidate":
+            message = (
+                f"Проверено CAD-кандидатов: {evaluations}/{budget}; "
+                f"перестроение и инженерные ограничения выполняются."
+            )
+        elif phase == "final_validation":
+            message = "Поиск завершён; повторно проверяю лучшую B-Rep-модель и все ограничения."
+        elif phase == "export_started":
+            message = "Геометрия подтверждена; экспортирую STEP/STL и отчёт."
+        elif phase == "completed":
+            message = (
+                f"Экспорт завершён: {evaluations} уникальных CAD-кандидатов; "
+                f"подготовлены STEP, STL и отчёт."
+            )
+        else:
+            message = "Обрабатываю CAD-модель."
+
+        if not job_id:
+            return
+        with JOBS_LOCK:
+            job = JOBS.get(job_id)
+            if job is None or job.get("status") != "running":
+                return
+            job["progress"] = message
+            job["progress_details"] = {
+                key: value for key, value in event.items()
+                if key != "message"
+            }
+            job["progress_updated_at"] = time.time()
+
     with CAD_EXECUTION_LOCK:
         report = optimize_cut_features(
             body.code, session_dir,
@@ -1002,25 +1061,17 @@ def _run_universal_optimization(body: UniversalOptimizeRequest, plan: dict[str, 
             seed=body.seed,
             restarts=body.restarts,
             require_single_solid=body.require_single_solid,
+            progress_callback=update_progress,
         )
-    # CADIO_FACE_PICK_OPTIMIZED_RESULT_V1: generate a pickable face mesh for best.py.
-    preview_metrics = None
-    preview_face_mesh_url = None
-    best_source_path = session_dir / "best.py"
-    if best_source_path.exists():
-        try:
-            preview_metrics = run_mesh(best_source_path, session_dir / "best_pick.stl")
-            preview_face_mesh_url = as_run_url(preview_metrics.pop("_face_mesh_path", None))
-        except Exception as exc:
-            logger.warning("Could not build selectable face mesh for optimized model %s: %s", session_id, exc)
-            preview_metrics = None
-            preview_face_mesh_url = None
 
+    # The optimizer already exports these STL files from the exact B-Reps it
+    # validated. Do not execute best.py a second time just to construct UI-only
+    # topology and face-picking metadata that this page does not consume.
     return {
         "session_id": session_id,
         "report": report,
-        "after_metrics": preview_metrics,
-        "after_face_mesh_url": preview_face_mesh_url,
+        "after_metrics": None,
+        "after_face_mesh_url": None,
         "before_mesh_url": f"/runs/{session_id}/initial.stl",
         "after_mesh_url": f"/runs/{session_id}/best.stl",
         "files": {name: f"/runs/{session_id}/{name}" for name in
@@ -1043,9 +1094,14 @@ def _execute_universal_job(job_id: str, body: UniversalOptimizeRequest, plan: di
         job = JOBS.get(job_id)
         if not job:
             return
-        job.update(status="running", progress="Перестраиваю CAD-кандидаты и проверяю B-Rep.", started_at=time.time())
+        job.update(
+            status="running",
+            progress="Подготовка CadQuery и проверка исходной B-Rep.",
+            progress_details={"phase": "starting"},
+            started_at=time.time(),
+        )
     try:
-        result = _run_universal_optimization(body, plan, session_id)
+        result = _run_universal_optimization(body, plan, session_id, job_id=job_id)
         with JOBS_LOCK:
             JOBS[job_id].update(status="success", progress="Оптимизация и инженерные проверки завершены.",
                                 result=result, finished_at=time.time())

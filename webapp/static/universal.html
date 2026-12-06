@@ -57,9 +57,9 @@
         <div class="settings-grid size-settings">
           <label class="position-toggle"><input id="optimizeSizes" type="checkbox" checked><span>Оптимизировать радиусы, диаметры и размеры профилей</span></label>
           <label>Макс. изменение размера<input id="maxSizeScale" type="number" min="1.01" max="3" step="0.05" value="1.5"></label>
-          <label>Допуск изменения объёма, %<input id="maxVolumeChange" type="number" min="0.1" max="25" step="0.5" value="5"></label>
+          <label>Допуск изменения объёма, %<input id="maxVolumeChange" type="number" min="0" max="25" step="0.1" value="0"></label>
         </div>
-        <p class="small-section">Когда оптимизация размеров включена, общий масштаб каждого отверстия меняется независимо от его формы; изменение объёма материала ограничено заданным процентом. Сними галочку, чтобы вернуться к режиму сохранения объёма.</p>
+        <p class="small-section">Размеры вырезов оптимизируются независимо. При допуске 0 общий объём всей детали сохраняется в пределах внутреннего численного допуска (0,05%). При положительном значении допускается указанное изменение объёма. Площадь поверхности не фиксируется.</p>
         <label class="position-toggle"><input id="optimizePositions" type="checkbox"><span>Разрешить смещение целых вырезающих инструментов (только cut(tool))</span></label>
         <div class="actions"><button id="analyze" class="secondary">Анализировать геометрию</button><button id="optimize" class="primary">Запустить оптимизацию</button></div>
         <label class="consent"><input id="consent" type="checkbox"><span>Я доверяю этому Python-коду и разрешаю его локальное выполнение CadQuery/OpenCascade. Понимаю, что AST-фильтр не является песочницей.</span></label>

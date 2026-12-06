@@ -13,6 +13,8 @@ from cadio.universal import (
     _execute,
     _numeric,
     _parameterize,
+    _section_measure,
+    _wire_distance,
     extract_cut_features,
     inspect_cut_features,
     interpret_universal_prompt,
@@ -562,6 +564,83 @@ wp = base.faces(">Z").workplane()
 result = wp.hole(16, 60)
 """
         self._assert_size_scale(source, "hole")
+
+
+class GeometryPerformanceRegressionTests(unittest.TestCase):
+    def test_wire_distance_returns_conservative_circle_clearance(self):
+        wire_a = cq.Workplane("XY").circle(5).wires().val()
+        wire_b = cq.Workplane("XY").center(17, 0).circle(5).wires().val()
+
+        distance = _wire_distance(wire_a, wire_b)
+
+        # The exact gap is 7 mm. Curve sampling subtracts its conservative
+        # deflection allowance, so the estimate may be slightly smaller.
+        self.assertGreaterEqual(distance, 6.8)
+        self.assertLessEqual(distance, 7.0 + 1e-8)
+
+    def test_large_contours_use_spatial_pruning_and_keep_clearance_bound(self):
+        def polygon_wire(radius, count, center_x=0.0):
+            points = [
+                (center_x + radius * math.cos(2.0 * math.pi * index / count),
+                 radius * math.sin(2.0 * math.pi * index / count))
+                for index in range(count)
+            ]
+            return cq.Workplane("XY").polyline(points).close().wires().val()
+
+        wire_a = polygon_wire(10.0, 360, 0.0)
+        wire_b = polygon_wire(10.0, 360, 25.0)
+        distance = _wire_distance(wire_a, wire_b)
+
+        # 360 x 360 segment pairs exceed the adaptive KD-tree threshold.
+        # The true gap is 5 mm; preserve the 2 * 0.02 mm conservative margin.
+        self.assertAlmostEqual(distance, 4.96, delta=0.02)
+
+    def test_clearance_distance_is_skipped_at_objective_only_stations(self):
+        source = """import cadquery as cq
+base = cq.Workplane("XY").box(100, 80, 40)
+tool_a = cq.Workplane("XY").center(-15, 0).circle(8).extrude(41, both=True)
+tool_b = cq.Workplane("XY").center(15, 0).circle(8).extrude(41, both=True)
+result = base.cut(tool_a).cut(tool_b)
+"""
+        shape = _execute(source)
+        from unittest.mock import patch
+
+        with patch("cadio.universal._wire_distance", wraps=_wire_distance) as distance:
+            inertia, records, clearance = _section_measure(
+                shape, "Z", "X", stations=3, clearance_stations=5
+            )
+
+        self.assertTrue(math.isfinite(inertia))
+        self.assertEqual(len(records), 3)
+        self.assertIsNotNone(clearance)
+        # Five clearance stations, three contour pairs (two hole-to-parent
+        # and one sibling-hole pair) at each station. Objective-only stations
+        # must not trigger the expensive contour-distance phase.
+        self.assertEqual(distance.call_count, 15)
+
+    def test_optimizer_reports_live_candidate_progress(self):
+        source = """import cadquery as cq
+base = cq.Workplane("XY").box(100, 80, 40)
+tool = cq.Workplane("XY").circle(8).extrude(41, both=True)
+result = base.cut(tool)
+"""
+        events = []
+        with tempfile.TemporaryDirectory() as tmp:
+            report = optimize_cut_features(
+                source, tmp, bending_axis="X", section_axis="Z",
+                min_wall_mm=2.0, steps=2, restarts=1,
+                max_aspect_ratio=1.2, objective_stations=3,
+                clearance_stations=3, seed=7,
+                progress_callback=events.append,
+            )
+
+        phases = [event.get("phase") for event in events]
+        self.assertIn("baseline_started", phases)
+        self.assertIn("search_started", phases)
+        self.assertIn("candidate_started", phases)
+        self.assertIn("candidate", phases)
+        self.assertIn("completed", phases)
+        self.assertGreater(report["optimizer"]["function_evaluations"], 0)
 
 
 class PromptAndCompatibilityTests(unittest.TestCase):

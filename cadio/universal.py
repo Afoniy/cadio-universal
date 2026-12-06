@@ -18,7 +18,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from scipy.optimize import minimize
@@ -1103,40 +1103,52 @@ def _execute(code: str, params: dict[str, float] | None = None):
 
 
 def _wire_distance(wire_a, wire_b, *, deflection_mm: float = 0.02) -> float:
-    """Return a conservative lower bound for the distance between two planar wires.
+    """Conservative distance between two planar wires.
 
-    OpenCascade's exact BRepExtrema distance on section wires can be extremely
-    slow for otherwise simple circle/rectangle contours. Approximate each edge
-    by a quasi-uniform-deflection polyline, compute the exact minimum distance
-    between the resulting line segments, then subtract twice the curve
-    deflection. The subtraction makes the returned value a conservative lower
-    bound (rather than an optimistic estimate) for the original curves.
+    Curves are sampled with the same deflection bound as before. Segment
+    distances are evaluated exactly, but a 3-D KD-tree prunes segment pairs:
+    two segments cannot be closer than the distance between their midpoints
+    minus both half-lengths. This preserves the conservative lower bound while
+    avoiding the old O(N*M) Python loop for every contour pair.
     """
     import numpy as np
+    from scipy.spatial import cKDTree
 
     def segments(wire):
-        result = []
+        starts = []
+        ends = []
         for edge in wire.Edges():
             points, _ = edge.sample(float(deflection_mm))
-            coords = [np.asarray((float(p.x), float(p.y), float(p.z)), dtype=float)
-                      for p in points]
+            coords = np.asarray(
+                [(float(p.x), float(p.y), float(p.z)) for p in points],
+                dtype=float,
+            )
             if edge.IsClosed() and len(coords) > 1:
-                coords.append(coords[0])
+                coords = np.vstack((coords, coords[0]))
             if len(coords) < 2:
                 vertices = edge.Vertices()
-                coords = [np.asarray((float(v.Center().x), float(v.Center().y), float(v.Center().z)), dtype=float)
-                          for v in vertices]
-            result.extend((coords[i], coords[i + 1]) for i in range(len(coords) - 1))
-        if not result:
+                coords = np.asarray(
+                    [(float(v.Center().x), float(v.Center().y), float(v.Center().z))
+                     for v in vertices],
+                    dtype=float,
+                )
+            if len(coords) >= 2:
+                starts.extend(coords[:-1])
+                ends.extend(coords[1:])
+        if not starts:
             raise ValueError("Не удалось дискретизировать контур для проверки зазора.")
-        return result
+        return np.asarray(starts, dtype=float), np.asarray(ends, dtype=float)
 
-    seg_a = segments(wire_a)
-    seg_b = segments(wire_b)
+    start_a, end_a = segments(wire_a)
+    start_b, end_b = segments(wire_b)
+    center_a = (start_a + end_a) * 0.5
+    center_b = (start_b + end_b) * 0.5
+    radius_a = np.linalg.norm(end_a - start_a, axis=1) * 0.5
+    radius_b = np.linalg.norm(end_b - start_b, axis=1) * 0.5
 
     def segment_distance(p0, p1, q0, q1):
-        # Closest points between two finite 3-D segments (Ericson, robust
-        # handling of parallel and degenerate segments).
+        # Closest points between two finite 3-D segments (including parallel
+        # and degenerate cases).
         u = p1 - p0
         v = q1 - q0
         w = p0 - q0
@@ -1166,29 +1178,75 @@ def _wire_distance(wire_a, wire_b, *, deflection_mm: float = 0.02) -> float:
         return float(np.linalg.norm((p0 + s * u) - (q0 + t * v)))
 
     best = math.inf
-    for p0, p1 in seg_a:
-        for q0, q1 in seg_b:
-            distance = segment_distance(p0, p1, q0, q1)
+    pair_count = int(len(start_a) * len(start_b))
+
+    # For modest contours the vectorization/KD-tree setup costs more than a
+    # direct loop. Keep the low-overhead exact path for <= 100k segment pairs;
+    # switch to spatial pruning only for genuinely large contour pairs.
+    if pair_count <= 100_000:
+        for p0, p1 in zip(start_a, end_a):
+            for q0, q1 in zip(start_b, end_b):
+                distance = segment_distance(p0, p1, q0, q1)
+                if distance < best:
+                    best = distance
+                    if best <= 1e-12:
+                        return 0.0
+        return max(0.0, float(best) - 2.0 * float(deflection_mm))
+
+    tree = cKDTree(center_b)
+    max_radius_b = float(np.max(radius_b))
+
+    # Establish a finite upper bound using the nearest midpoint of each A
+    # segment. A nearest midpoint is only a seed; the radius search below
+    # still checks every pair that could improve the current exact distance.
+    nearest_indices = tree.query(center_a, k=1)[1]
+    for index_a, index_b in enumerate(nearest_indices):
+        distance = segment_distance(
+            start_a[index_a], end_a[index_a],
+            start_b[int(index_b)], end_b[int(index_b)],
+        )
+        if distance < best:
+            best = distance
+            if best <= 1e-12:
+                return 0.0
+
+    # A pair can improve best only if its midpoint distance is less than
+    # best + half_length(A) + half_length(B). Using max_radius_b in the KD-tree
+    # query is conservative; the per-pair bound removes the remaining extras.
+    for index_a in np.argsort(radius_a):
+        search_radius = best + float(radius_a[index_a]) + max_radius_b + 1e-12
+        candidates = tree.query_ball_point(center_a[index_a], search_radius)
+        for index_b in candidates:
+            center_distance = float(np.linalg.norm(center_a[index_a] - center_b[index_b]))
+            if center_distance - radius_a[index_a] - radius_b[index_b] >= best:
+                continue
+            distance = segment_distance(
+                start_a[index_a], end_a[index_a],
+                start_b[index_b], end_b[index_b],
+            )
             if distance < best:
                 best = distance
                 if best <= 1e-12:
                     return 0.0
-    # Each approximated curve is within deflection_mm of the source curve.
-    # Subtract both errors so the clearance check can never overstate wall
-    # thickness because of tessellation.
+
+    # Each sampled curve is within deflection_mm of its source curve. Subtract
+    # both deviations so the returned clearance never overstates wall size.
     return max(0.0, float(best) - 2.0 * float(deflection_mm))
 
+def _classify_section_wires(wires, *, measure_clearance: bool = True,
+                            build_regions: bool = True):
+    """Classify nested loops, optionally skipping work not needed at a station.
 
-def _classify_section_wires(wires):
-    """Return material faces and meaningful wall distances for nested loops.
-
-    Distances between unrelated outer components are not treated as wall
-    thickness. We measure hole-to-parent-boundary and sibling-hole distances.
+    Objective-only stations need material regions but no wire distances.
+    Clearance-only stations need nesting and distances but not constructed
+    material faces. The default retains the original full behavior for callers
+    outside the optimizer.
     """
     import cadquery as cq
     from OCP.BRepClass import BRepClass_FaceClassifier
     from OCP.TopAbs import TopAbs_State
     from OCP.gp import gp_Pnt
+
     if not wires:
         raise ValueError("Сечение не содержит замкнутых контуров.")
     items = []
@@ -1232,11 +1290,15 @@ def _classify_section_wires(wires):
         item["depth"] = depth(item)
 
     regions = []
-    for item in items:
-        if item["depth"] % 2 == 0:
-            holes = [child["wire"] for child in items
-                     if child["parent"] is item and child["depth"] == item["depth"] + 1]
-            regions.append(cq.Face.makeFromWires(item["wire"], holes))
+    if build_regions:
+        for item in items:
+            if item["depth"] % 2 == 0:
+                holes = [child["wire"] for child in items
+                         if child["parent"] is item and child["depth"] == item["depth"] + 1]
+                regions.append(cq.Face.makeFromWires(item["wire"], holes))
+
+    if not measure_clearance:
+        return regions, None
 
     clearances = []
     distance_cache = {}
@@ -1244,18 +1306,13 @@ def _classify_section_wires(wires):
     def cached_distance(a, b):
         key = tuple(sorted((a["index"], b["index"])))
         if key not in distance_cache:
-            distance_cache[key] = _wire_distance(
-                a["wire"], b["wire"]
-            )
+            distance_cache[key] = _wire_distance(a["wire"], b["wire"])
         return distance_cache[key]
 
     for item in items:
         if item["depth"] % 2 == 1 and item["parent"] is not None:
-            # Проверяем расстояние от отверстия до внешней
-            # границы материальной области.
             parent_distance = cached_distance(item, item["parent"])
             clearances.append(parent_distance)
-
             siblings = [
                 other for other in items
                 if other is not item
@@ -1263,22 +1320,19 @@ def _classify_section_wires(wires):
                 and other["depth"] == item["depth"]
                 and other["index"] > item["index"]
             ]
-
             for other in siblings:
                 distance = cached_distance(item, other)
-
-                # Касающиеся контуры образуют одну связанную
-                # границу полости, а не отдельные отверстия.
+                # Touching contours form one connected cavity boundary.
                 if distance > 1e-7:
                     clearances.append(distance)
 
     return regions, (min(clearances) if clearances else None)
 
-
 def _section_measure(shape, section_axis: str, bending_axis: str, *, stations: int = 5, clearance_stations: int | None = None) -> tuple[float, list[dict[str, float]], float | None]:
     import cadquery as cq
     from OCP.GProp import GProp_GProps
     from OCP.BRepGProp import BRepGProp
+
     bb = shape.BoundingBox()
     axis_attr = {"X": ("xmin", "xmax", 0), "Y": ("ymin", "ymax", 1), "Z": ("zmin", "zmax", 2)}
     lo_name, hi_name, coord = axis_attr[section_axis]
@@ -1305,6 +1359,8 @@ def _section_measure(shape, section_axis: str, bending_axis: str, *, stations: i
     records = []
     clearances = []
     for fraction in fractions:
+        is_objective_station = round(float(fraction), 12) in objective_fractions
+        is_clearance_station = round(float(fraction), 12) in clearance_fractions
         point = list(bbox_center)
         point[coord] = lo + float(fraction) * (hi - lo)
         plane = cq.Plane(origin=tuple(point), normal=axis_vec)
@@ -1312,10 +1368,14 @@ def _section_measure(shape, section_axis: str, bending_axis: str, *, stations: i
         wires = section.wires().vals()
         if not wires:
             continue
-        regions, clearance = _classify_section_wires(wires)
-        if round(float(fraction), 12) in clearance_fractions and clearance is not None:
+        regions, clearance = _classify_section_wires(
+            wires,
+            measure_clearance=is_clearance_station,
+            build_regions=is_objective_station,
+        )
+        if is_clearance_station and clearance is not None:
             clearances.append(clearance)
-        if round(float(fraction), 12) not in objective_fractions:
+        if not is_objective_station:
             continue
         compound = cq.Compound.makeCompound(regions)
         props = GProp_GProps()
@@ -1333,7 +1393,6 @@ def _section_measure(shape, section_axis: str, bending_axis: str, *, stations: i
     clearance = min(clearances) if clearances else None
     return inertia, records, clearance
 
-
 def _bbox_tuple(shape):
     b = shape.BoundingBox()
     return (float(b.xmin), float(b.xmax), float(b.ymin), float(b.ymax), float(b.zmin), float(b.zmax))
@@ -1350,7 +1409,8 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
                           restarts: int = 3,
     optimize_sizes: bool = False,
     max_size_scale: float = 1.5,
-    max_volume_change_percent: float = 5.0,
+    max_volume_change_percent: float = 0.0,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Optimize shape variables in sketch-derived cut profiles on real B-Reps.
 
@@ -1389,9 +1449,9 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
         raise ValueError("volume_tolerance должен быть в диапазоне (0, 0.01].")
     if not math.isfinite(float(max_size_scale)) or not 1.0 < max_size_scale <= 3.0:
         raise ValueError("max_size_scale должен быть в диапазоне (1, 3].")
-    if not math.isfinite(float(max_volume_change_percent)) or not 0.0 < max_volume_change_percent <= 25.0:
-        raise ValueError("max_volume_change_percent должен быть в диапазоне (0, 25].")
-    effective_volume_tolerance = (max_volume_change_percent / 100.0) if optimize_sizes else volume_tolerance
+    if not math.isfinite(float(max_volume_change_percent)) or not 0.0 <= max_volume_change_percent <= 25.0:
+        raise ValueError("max_volume_change_percent должен быть в диапазоне [0, 25].")
+    effective_volume_tolerance = (max_volume_change_percent / 100.0) if optimize_sizes and max_volume_change_percent > 0 else volume_tolerance
 
     features = extract_cut_features(source)
     if not features:
@@ -1436,6 +1496,17 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
         "export_seconds": 0.0,
     }
 
+    def notify_progress(phase: str, **details: Any) -> None:
+        if not callable(progress_callback):
+            return
+        try:
+            progress_callback({"phase": phase, **details})
+        except Exception:
+            # Progress reporting must never interrupt a geometry evaluation.
+            pass
+
+    notify_progress("baseline_started", message="Проверка исходной B-Rep и начальных сечений.")
+
     def timed_execute(code, params=None):
         diagnostics["execute_calls"] += 1
         t = time.perf_counter()
@@ -1472,6 +1543,12 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
     if not math.isfinite(original_volume) or original_volume <= 0:
         raise ValueError("Исходная модель имеет некорректный объём.")
     initial_inertia, initial_sections, initial_clearance = timed_section(original_shape)
+    notify_progress(
+        "baseline_complete",
+        initial_clearance_mm=initial_clearance,
+        execute_seconds=diagnostics["execute_seconds"],
+        section_seconds=diagnostics["section_seconds"],
+    )
     if min_wall_mm > 0:
         if initial_clearance is None:
             raise ValueError("Не удалось подтвердить минимальный зазор в выбранных сечениях; условие толщины стенки нельзя считать выполненным.")
@@ -1546,6 +1623,12 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
             diagnostics["cache_hits"] += 1
             return cache[key]
         evaluations += 1
+        notify_progress(
+            "candidate_started",
+            evaluations=evaluations,
+            evaluation_budget=maxfun,
+            cache_hits=diagnostics["cache_hits"],
+        )
         params, profile_rows, position_rows = decode(candidate_x)
         try:
             candidate = timed_execute(parameterized, params)
@@ -1581,6 +1664,14 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
             history.append({"evaluation": evaluations, "loss": invalid_loss, "valid": False,
                             "error": result[1]["error"]})
         cache[key] = result
+        notify_progress(
+            "candidate",
+            evaluations=evaluations,
+            evaluation_budget=maxfun,
+            cache_hits=diagnostics["cache_hits"],
+            execute_seconds=diagnostics["execute_seconds"],
+            section_seconds=diagnostics["section_seconds"],
+        )
         return result
 
     def objective(x: np.ndarray) -> float:
@@ -1588,6 +1679,13 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
 
     maxfun = min(2500, max(100, steps * max(2, n_vars + 1)))
     finite_difference_step = 1e-3
+    notify_progress(
+        "search_started",
+        evaluation_budget=maxfun,
+        variable_count=n_vars,
+        profile_count=n_profiles,
+        restart_count=restarts,
+    )
 
     # Evaluate the original design first; it remains a valid fallback.
     evaluate(x0)
@@ -1605,6 +1703,13 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
             start_x = rng.uniform(lower, upper)
 
         run_start_evaluations = evaluations
+        notify_progress(
+            "optimizer_run",
+            run_index=run_index + 1,
+            restart_count=restarts,
+            evaluations=evaluations,
+            evaluation_budget=maxfun,
+        )
         opt_run = minimize(
             objective, start_x, method="L-BFGS-B", bounds=bounds,
             options={
@@ -1642,6 +1747,12 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
             + "; ".join(errors[-3:])
         )
     best_loss, best_record = min(feasible, key=lambda item: item[0])
+    notify_progress(
+        "final_validation",
+        evaluations=evaluations,
+        evaluation_budget=maxfun,
+        section_seconds=diagnostics["section_seconds"],
+    )
 
     best_params: dict[str, float] = {}
     for row in best_record["profile_parameters"]:
@@ -1690,6 +1801,7 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
     if not best_shape.isValid():
         raise RuntimeError("Финальная CAD-модель не прошла проверку B-Rep.")
 
+    notify_progress("export_started", evaluations=evaluations)
     export_started = time.perf_counter()
     cq.exporters.export(original_shape, str(out / "initial.step"))
     cq.exporters.export(best_shape, str(out / "best.step"))
@@ -1717,7 +1829,7 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
         "source_features": [feature.public() for feature in features],
         "settings": {
             "bending_axis": bending_axis, "section_axis": section_axis, "source_planes": planes,
-            "min_wall_mm": min_wall_mm, "optimize_sizes": optimize_sizes, "max_size_scale": max_size_scale, "max_volume_change_percent": max_volume_change_percent, "preserve_volume": not optimize_sizes, "volume_tolerance_percent": effective_volume_tolerance * 100.0,
+            "min_wall_mm": min_wall_mm, "optimize_sizes": optimize_sizes, "max_size_scale": max_size_scale, "max_volume_change_percent": max_volume_change_percent, "preserve_volume": effective_volume_tolerance <= volume_tolerance, "volume_constraint_mode": "numerical_preservation" if effective_volume_tolerance <= volume_tolerance else "bounded_change", "volume_tolerance_percent": effective_volume_tolerance * 100.0,
             "bbox_tolerance_mm": bbox_tolerance_mm,
             "optimize_positions": optimize_positions, "steps": steps,
             "max_axis_scale": max_aspect_ratio, "objective_stations": objective_stations,
@@ -1773,6 +1885,15 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
         "engineering_note": "Оптимизируется средний центральный момент инерции по нескольким сечениям. Это геометрический proxy; нагрузки, напряжения, прогиб, устойчивость и усталость не рассчитываются.",
     }
     (out / "result.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    notify_progress(
+        "completed",
+        evaluations=evaluations,
+        evaluation_budget=maxfun,
+        runtime_seconds=report["runtime_seconds"],
+        execute_seconds=diagnostics["execute_seconds"],
+        section_seconds=diagnostics["section_seconds"],
+        export_seconds=diagnostics["export_seconds"],
+    )
     return report
 
 
