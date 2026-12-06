@@ -166,12 +166,16 @@ class CadQuerySectionEvaluator:
         self.volume_tolerance = volume_tolerance
         self.preserve_outer_bounds = bool(preserve_outer_bounds)
         self.bbox_tolerance_mm = bbox_tolerance_mm
+        self._clearance_required = any(
+            item.hard and item.metric in {"min_sampled_clearance_mm", "clearance_mm", "clearance"}
+            for item in self.task.constraints
+        )
 
-        from cadio.universal import _execute, _section_measure
+        from cadio.universal import _execute, _section_measure_detailed
         from cadio.math_core.geometry_snapshot import GeometrySnapshot
 
         self._execute = _execute
-        self._section_measure = _section_measure
+        self._section_measure_detailed = _section_measure_detailed
         self._snapshot_type = GeometrySnapshot
         self._baseline_shape = self._execute(self.source)
         self._baseline_snapshot = GeometrySnapshot.capture(self._baseline_shape)
@@ -193,15 +197,19 @@ class CadQuerySectionEvaluator:
                 if any(abs(float(a) - float(b)) > max(self.bbox_tolerance_mm, 1e-4)
                        for a, b in zip(declared_size, baseline_size)):
                     raise ValueError("bbox_size_mm in position feature context does not match the verified baseline B-Rep.")
-        self._baseline_inertia, self._baseline_sections, self._baseline_clearance = self._section_measure(
-            self._baseline_shape,
-            self.section_axis,
-            self.bending_axis,
-            stations=self.objective_stations,
-            clearance_stations=self.clearance_stations,
+        self._baseline_measurement = self._section_measure_detailed(
+            self._baseline_shape, self.section_axis, self.bending_axis,
+            stations=self.objective_stations, clearance_stations=self.clearance_stations,
         )
-        if not math.isfinite(float(self._baseline_inertia)) or self._baseline_inertia <= 0:
-            raise ValueError("Baseline section inertia is not finite and positive.")
+        self._baseline_inertia = self._baseline_measurement.inertia_mm4
+        self._baseline_sections = list(self._baseline_measurement.objective_records)
+        self._baseline_clearance = self._baseline_measurement.minimum_clearance_mm
+        if self._baseline_inertia is None or not math.isfinite(float(self._baseline_inertia)) or self._baseline_inertia <= 0:
+            raise ValueError("Baseline objective section coverage is incomplete or inertia is not positive.")
+        if self._clearance_required:
+            coverage = self._baseline_measurement.clearance_coverage
+            if coverage.get("evaluated") != coverage.get("requested"):
+                raise ValueError(f"Baseline clearance coverage is incomplete: {dict(coverage)}")
 
     @property
     def baseline_snapshot(self):
@@ -273,13 +281,15 @@ class CadQuerySectionEvaluator:
                 f"(limit {self.bbox_tolerance_mm:.6g} mm)."
             )
 
-        inertia, records, clearance = self._section_measure(
-            candidate,
-            self.section_axis,
-            self.bending_axis,
-            stations=self.objective_stations,
-            clearance_stations=self.clearance_stations,
+        measurement = self._section_measure_detailed(
+            candidate, self.section_axis, self.bending_axis,
+            stations=self.objective_stations, clearance_stations=self.clearance_stations,
         )
+        if measurement.inertia_mm4 is None:
+            raise ValueError(f"Candidate objective section coverage is incomplete: {dict(measurement.objective_coverage)}")
+        if self._clearance_required and measurement.clearance_coverage.get("evaluated") != measurement.clearance_coverage.get("requested"):
+            raise ValueError(f"Candidate clearance coverage is incomplete: {dict(measurement.clearance_coverage)}")
+        inertia, records, clearance = measurement
         metrics = self._station_metric_map(records)
         # Task metrics are explicit contracts. Known aliases are measured;
         # unknown requested metrics remain absent and are rejected by the
@@ -309,12 +319,16 @@ class CadQuerySectionEvaluator:
             "section_axis": self.section_axis,
             "bending_axis": self.bending_axis,
             "section_records": [dict(item) for item in records],
+            "section_measurement_coverage": {"objective": dict(measurement.objective_coverage), "clearance": dict(measurement.clearance_coverage)},
             "sampled_clearance_mm": clearance,
             "volume_relative_delta": volume_delta,
             "bbox_max_deviation_mm": bbox_delta,
             "missing_requested_metrics": missing_metrics,
             "missing_requested_constraints": missing_constraints,
-            "geometry_validation": "passed",
+            "geometry_validation": "not_run",
+            "geometry_validation_status": "not_run",
+            "geometry_validation_scope": "new_validation_pipeline_not_invoked",
+            "legacy_geometry_constraints": "passed" if not missing_metrics and not missing_constraints else "incomplete",
             "analysis_type": "sampled_geometric_section_inertia_not_FEA",
         }
         return Evaluation(
@@ -348,6 +362,7 @@ class CadQuerySectionEvaluator:
                 "section_axis": self.section_axis,
                 "bending_axis": self.bending_axis,
                 "section_records": [dict(item) for item in self._baseline_sections],
+                "section_measurement_coverage": {"objective": dict(self._baseline_measurement.objective_coverage), "clearance": dict(self._baseline_measurement.clearance_coverage)},
                 "sampled_clearance_mm": self._baseline_clearance,
                 "missing_requested_metrics": missing_metrics,
                 "missing_requested_constraints": missing_constraints,

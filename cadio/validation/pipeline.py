@@ -1,7 +1,7 @@
-"""Composable, fail-closed geometry validation pipeline."""
+"""Composable geometry validation pipeline with mandatory/diagnostic policy."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Mapping
 
 from .model import ValidationCheckResult, ValidationReport, ValidationStatus
@@ -23,21 +23,24 @@ def aggregate_status(results: tuple[ValidationCheckResult, ...] | list[Validatio
 class ValidationCheck:
     name: str
     function: CheckFunction
+    required: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("Check name must be non-empty.")
         if not callable(self.function):
             raise TypeError("Check function must be callable.")
+        if not isinstance(self.required, bool):
+            raise TypeError("Check required flag must be bool.")
         object.__setattr__(self, "name", self.name.strip())
 
 
 class GeometryValidationPipeline:
-    """Runs named checks and returns one deterministic three-state report.
+    """Run named checks; exceptions are inconclusive, never passes.
 
-    Exceptions are not treated as passes. A required check that raises, returns
-    a malformed value, or is omitted produces an ``inconclusive`` result.
-    A confirmed failed check dominates an inconclusive check in aggregation.
+    The report status includes all checks. ``report.candidate_status`` gates on
+    required checks and any confirmed failure, while permitting optional
+    diagnostics to remain inconclusive without hiding them from the report.
     """
 
     def __init__(self, checks: tuple[ValidationCheck, ...] | list[ValidationCheck] = ()):
@@ -67,7 +70,6 @@ class GeometryValidationPipeline:
             raise TypeError("Validation context must be a mapping.")
         results: list[ValidationCheckResult] = []
         available = {check.name for check in self._checks}
-
         expected = tuple(expected_check_names or ())
         if len(expected) != len(set(expected)):
             raise ValueError("Expected validation check names must be unique.")
@@ -79,6 +81,7 @@ class GeometryValidationPipeline:
                     status=ValidationStatus.INCONCLUSIVE,
                     message="Required validation check is not registered.",
                     details={"reason": "missing_check"},
+                    required=True,
                 ))
 
         for check in self._checks:
@@ -90,12 +93,16 @@ class GeometryValidationPipeline:
                     raise ValueError(
                         f"Check returned name {result.name!r}; expected {check.name!r}."
                     )
+                # Explicit expected names are mandatory even if a check was
+                # registered as advisory by mistake.
+                result = replace(result, required=(check.required or check.name in expected))
             except Exception as exc:
                 result = ValidationCheckResult(
                     name=check.name,
                     status=ValidationStatus.INCONCLUSIVE,
                     message=f"Validation check could not complete: {type(exc).__name__}: {exc}",
                     details={"reason": "check_exception", "exception_type": type(exc).__name__},
+                    required=(check.required or check.name in expected),
                 )
             results.append(result)
 

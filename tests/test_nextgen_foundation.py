@@ -527,6 +527,49 @@ class CadQuerySectionEvaluatorTests(unittest.TestCase):
 
         universal._section_measure = section_measure
 
+        # Detailed measurement contract used by CadQuerySectionEvaluator.
+        from cadio.validation.legacy_integration import SectionMeasurement
+
+        def section_measure_detailed(
+            shape, section_axis, bending_axis, *, stations=5,
+            clearance_stations=21,
+        ):
+            records = tuple(
+                {
+                    "station_fraction": (index + 1) / (stations + 1),
+                    "inertia_mm4": shape.inertia * (1.0 + 0.1 * index),
+                }
+                for index in range(stations)
+            )
+            clearance_count = (
+                stations if clearance_stations is None else clearance_stations
+            )
+            clearance_samples = tuple(
+                float(shape.clearance) for _ in range(clearance_count)
+            )
+
+            return SectionMeasurement(
+                inertia_mm4=sum(
+                    item["inertia_mm4"] for item in records
+                ) / len(records),
+                objective_records=records,
+                clearance_samples_mm=clearance_samples,
+                station_records=records,
+                objective_coverage={
+                    "requested": stations,
+                    "evaluated": len(records),
+                },
+                clearance_coverage={
+                    "requested": clearance_count,
+                    "evaluated": len(clearance_samples),
+                },
+                minimum_clearance_mm=(
+                    min(clearance_samples) if clearance_samples else None
+                ),
+            )
+
+        universal._section_measure_detailed = section_measure_detailed
+
         math_core = types.ModuleType("cadio.math_core")
         math_core.__path__ = []
         snapshot_module = types.ModuleType("cadio.math_core.geometry_snapshot")
@@ -848,6 +891,14 @@ class RealCadQueryIntegrationTests(unittest.TestCase):
         universal._execute = execute
         universal._bbox_tuple = bbox_tuple
         universal._section_measure = section_measure
+
+        # Use the real production measurement implementation on real B-Reps.
+        # The adapter module remains mocked only for feature discovery and
+        # source parameterization.
+        from cadio.universal import (
+            _section_measure_detailed as production_section_measure_detailed,
+        )
+        universal._section_measure_detailed = production_section_measure_detailed
 
         modules = {
             "cadio.universal": universal,

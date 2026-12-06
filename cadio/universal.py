@@ -23,6 +23,13 @@ from typing import Any, Callable
 import numpy as np
 from scipy.optimize import minimize
 
+from cadio.validation.legacy_integration import (
+    CandidateValidationError, SectionMeasurement, append_thickness_diagnostic,
+    append_validation_check, brep_only_validation_report, build_brep_integrity_result,
+    build_candidate_validation_report, inconclusive_candidate_report,
+    measure_sections_detailed, saved_best_rebuild_check,
+)
+
 
 PROFILE_METHODS = {
     "circle", "rect", "slot2D", "ellipse", "polygon", "polyline", "spline",
@@ -1080,7 +1087,7 @@ def cadio_translate_tool(tool, du, dv, plane_name='XY'):
     return result[:insertion] + "\n\n" + helper + "\n" + result[insertion:]
 
 
-def _execute(code: str, params: dict[str, float] | None = None):
+def _execute(code: str, params: dict[str, float] | None = None, *, validate_shape: bool = True):
     import cadquery as cq
     namespace = {"cq": cq, "math": math, "np": np}
     namespace.update(params or {})
@@ -1095,10 +1102,11 @@ def _execute(code: str, params: dict[str, float] | None = None):
         obj = values[0] if len(values) == 1 else cq.Compound.makeCompound(values)
     if not isinstance(obj, cq.Shape):
         raise ValueError("Итоговый объект не является CadQuery Shape.")
-    if not obj.isValid():
-        raise ValueError("CadQuery построил невалидную B-Rep геометрию.")
-    if not obj.Solids():
-        raise ValueError("Итоговая геометрия не содержит твёрдых тел.")
+    if validate_shape:
+        if not obj.isValid():
+            raise ValueError("CadQuery построил невалидную B-Rep геометрию.")
+        if not obj.Solids():
+            raise ValueError("Итоговая геометрия не содержит твёрдых тел.")
     return obj
 
 
@@ -1328,70 +1336,34 @@ def _classify_section_wires(wires, *, measure_clearance: bool = True,
 
     return regions, (min(clearances) if clearances else None)
 
-def _section_measure(shape, section_axis: str, bending_axis: str, *, stations: int = 5, clearance_stations: int | None = None) -> tuple[float, list[dict[str, float]], float | None]:
-    import cadquery as cq
-    from OCP.GProp import GProp_GProps
-    from OCP.BRepGProp import BRepGProp
+def _section_measure_detailed(
+    shape, section_axis: str, bending_axis: str, *, stations: int = 5,
+    clearance_stations: int | None = None,
+) -> SectionMeasurement:
+    return measure_sections_detailed(
+        shape, section_axis, bending_axis,
+        stations=stations, clearance_stations=clearance_stations,
+        classify_section_wires=_classify_section_wires,
+        axis_vector=AXIS_VECTOR, axis_index=AXIS_INDEX,
+    )
 
-    bb = shape.BoundingBox()
-    axis_attr = {"X": ("xmin", "xmax", 0), "Y": ("ymin", "ymax", 1), "Z": ("zmin", "zmax", 2)}
-    lo_name, hi_name, coord = axis_attr[section_axis]
-    lo, hi = float(getattr(bb, lo_name)), float(getattr(bb, hi_name))
-    if hi - lo <= 1e-7:
-        raise ValueError(f"Модель имеет нулевую длину по оси сечения {section_axis}.")
-    axis_vec = AXIS_VECTOR[section_axis]
-    axis_index = AXIS_INDEX[bending_axis]
-    bbox_center = [
-        (float(bb.xmin) + float(bb.xmax)) / 2.0,
-        (float(bb.ymin) + float(bb.ymax)) / 2.0,
-        (float(bb.zmin) + float(bb.zmax)) / 2.0,
-    ]
-    objective_fractions = {
-        round(float(value), 12)
-        for value in np.linspace(0.12, 0.88, max(3, int(stations)))
-    }
-    clearance_count = max(3, int(clearance_stations if clearance_stations is not None else stations))
-    clearance_fractions = {
-        round(float(value), 12)
-        for value in np.linspace(0.04, 0.96, clearance_count)
-    }
-    fractions = sorted(objective_fractions | clearance_fractions)
-    records = []
-    clearances = []
-    for fraction in fractions:
-        is_objective_station = round(float(fraction), 12) in objective_fractions
-        is_clearance_station = round(float(fraction), 12) in clearance_fractions
-        point = list(bbox_center)
-        point[coord] = lo + float(fraction) * (hi - lo)
-        plane = cq.Plane(origin=tuple(point), normal=axis_vec)
-        section = cq.Workplane(plane).add(shape).section()
-        wires = section.wires().vals()
-        if not wires:
-            continue
-        regions, clearance = _classify_section_wires(
-            wires,
-            measure_clearance=is_clearance_station,
-            build_regions=is_objective_station,
+
+def _section_measure(
+    shape, section_axis: str, bending_axis: str, *, stations: int = 5,
+    clearance_stations: int | None = None,
+) -> tuple[float, list[dict[str, float]], float | None]:
+    """Backward-compatible tuple API; incomplete objective stations fail closed."""
+    measurement = _section_measure_detailed(
+        shape, section_axis, bending_axis,
+        stations=stations, clearance_stations=clearance_stations,
+    )
+    if measurement.inertia_mm4 is None:
+        raise ValueError(
+            "Objective section coverage is incomplete: "
+            f"{dict(measurement.objective_coverage)}"
         )
-        if is_clearance_station and clearance is not None:
-            clearances.append(clearance)
-        if not is_objective_station:
-            continue
-        compound = cq.Compound.makeCompound(regions)
-        props = GProp_GProps()
-        BRepGProp.SurfaceProperties_s(compound.wrapped, props)
-        matrix = props.MatrixOfInertia()
-        value = float(matrix.Value(axis_index, axis_index))
-        area = float(props.Mass())
-        if not (math.isfinite(value) and value > 0 and math.isfinite(area) and area > 0):
-            continue
-        records.append({"station_fraction": float(fraction), "axis": bending_axis,
-                        "inertia_mm4": value, "area_mm2": area, "loop_count": len(wires)})
-    if len(records) < 2:
-        raise ValueError(f"Удалось построить только {len(records)} пригодных сечений вдоль {section_axis}; требуется не менее двух.")
-    inertia = statistics.fmean(item["inertia_mm4"] for item in records)
-    clearance = min(clearances) if clearances else None
-    return inertia, records, clearance
+    return measurement.inertia_mm4, list(measurement.objective_records), measurement.minimum_clearance_mm
+
 
 def _bbox_tuple(shape):
     b = shape.BoundingBox()
@@ -1411,6 +1383,8 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
     max_size_scale: float = 1.5,
     max_volume_change_percent: float = 0.0,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
+                          diagnose_3d_thickness: bool = False,
+                          thickness_max_samples: int = 2048,
 ) -> dict[str, Any]:
     """Optimize shape variables in sketch-derived cut profiles on real B-Reps.
 
@@ -1451,6 +1425,10 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
         raise ValueError("max_size_scale должен быть в диапазоне (1, 3].")
     if not math.isfinite(float(max_volume_change_percent)) or not 0.0 <= max_volume_change_percent <= 25.0:
         raise ValueError("max_volume_change_percent должен быть в диапазоне [0, 25].")
+    if not isinstance(diagnose_3d_thickness, bool):
+        raise ValueError("diagnose_3d_thickness must be bool.")
+    if isinstance(thickness_max_samples, bool) or not isinstance(thickness_max_samples, int) or not 1 <= thickness_max_samples <= 50000:
+        raise ValueError("thickness_max_samples must be an integer in 1..50000.")
     effective_volume_tolerance = (max_volume_change_percent / 100.0) if optimize_sizes and max_volume_change_percent > 0 else volume_tolerance
 
     features = extract_cut_features(source)
@@ -1494,6 +1472,7 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
         "cache_hits": 0,
         "optimizer_seconds": 0.0,
         "export_seconds": 0.0,
+        "validation_seconds": 0.0,
     }
 
     def notify_progress(phase: str, **details: Any) -> None:
@@ -1511,7 +1490,7 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
         diagnostics["execute_calls"] += 1
         t = time.perf_counter()
         try:
-            return _execute(code, params)
+            return _execute(code, params, validate_shape=False)
         finally:
             diagnostics["execute_seconds"] += time.perf_counter() - t
 
@@ -1519,7 +1498,7 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
         diagnostics["section_calls"] += 1
         t = time.perf_counter()
         try:
-            return _section_measure(
+            return _section_measure_detailed(
                 shape, section_axis, bending_axis,
                 stations=objective_stations,
                 clearance_stations=clearance_stations,
@@ -1531,9 +1510,24 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
     # performed before the user calls this optimizer explicitly.
     parameterized = _parameterize(source, features, optimize_positions=optimize_positions, optimize_sizes=optimize_sizes)
     original_shape = timed_execute(source)
-    solid_count = len(original_shape.Solids())
-    if require_single_solid and solid_count != 1:
-        raise ValueError(f"Исходная модель должна содержать одно твёрдое тело; получено {solid_count}.")
+    out = Path(out_dir).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    validation_started = time.perf_counter()
+    initial_brep_result = build_brep_integrity_result(
+        original_shape, expected_solids=1 if require_single_solid else None,
+    )
+    diagnostics["validation_seconds"] += time.perf_counter() - validation_started
+    if initial_brep_result.status.value != "passed":
+        initial_validation = brep_only_validation_report(
+            initial_brep_result, metadata={"stage": "baseline_brep_gate"},
+        )
+        (out / "initial.py").write_text(source, encoding="utf-8")
+        (out / "validation_initial.json").write_text(
+            json.dumps(initial_validation.to_dict(), ensure_ascii=False, indent=2, allow_nan=False),
+            encoding="utf-8",
+        )
+        (out / "validation_history.jsonl").write_text("", encoding="utf-8")
+        raise ValueError("Исходная модель не прошла B-Rep integrity: " + json.dumps(initial_validation.to_dict(), ensure_ascii=False))
     original_bbox = _bbox_tuple(original_shape)
     bbox_max_dimension = max(original_bbox[1]-original_bbox[0], original_bbox[3]-original_bbox[2], original_bbox[5]-original_bbox[4])
     # OpenCascade may report tiny bounding-box overshoots around trimmed
@@ -1542,18 +1536,39 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
     original_volume = float(original_shape.Volume())
     if not math.isfinite(original_volume) or original_volume <= 0:
         raise ValueError("Исходная модель имеет некорректный объём.")
-    initial_inertia, initial_sections, initial_clearance = timed_section(original_shape)
+    initial_measurement = timed_section(original_shape)
+    initial_inertia, initial_sections, initial_clearance = initial_measurement
+    validation_started = time.perf_counter()
+    initial_validation = build_candidate_validation_report(
+        original_shape, original_shape, initial_measurement,
+        expected_solids=1 if require_single_solid else None,
+        max_relative_volume_change=effective_volume_tolerance,
+        max_bbox_delta_mm=bbox_tolerance_mm,
+        minimum_clearance_mm=min_wall_mm,
+        metadata={"stage": "baseline", "engine": "legacy_universal"},
+        brep_result=initial_brep_result,
+    )
+    diagnostics["validation_seconds"] += time.perf_counter() - validation_started
+    (out / "initial.py").write_text(source, encoding="utf-8")
+    (out / "validation_initial.json").write_text(
+        json.dumps(initial_validation.to_dict(), ensure_ascii=False, indent=2, allow_nan=False),
+        encoding="utf-8",
+    )
+    (out / "validation_history.jsonl").write_text("", encoding="utf-8")
     notify_progress(
         "baseline_complete",
         initial_clearance_mm=initial_clearance,
+        validation_status=initial_validation.status.value,
+        candidate_status=initial_validation.candidate_status.value,
         execute_seconds=diagnostics["execute_seconds"],
         section_seconds=diagnostics["section_seconds"],
     )
-    if min_wall_mm > 0:
-        if initial_clearance is None:
-            raise ValueError("Не удалось подтвердить минимальный зазор в выбранных сечениях; условие толщины стенки нельзя считать выполненным.")
-        if initial_clearance < min_wall_mm - 1e-5:
-            raise ValueError(f"Исходная модель нарушает минимальный зазор: {initial_clearance:.6g} мм < {min_wall_mm:.6g} мм.")
+    if initial_validation.candidate_status.value != "passed":
+        raise ValueError(
+            "Исходная модель не прошла обязательную инженерную валидацию: "
+            + json.dumps(initial_validation.to_dict(), ensure_ascii=False)
+        )
+
 
     n_profiles = len(profile_ids)
     n_positions = len(features) if optimize_positions else 0
@@ -1576,6 +1591,10 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
     rng = np.random.default_rng(seed)
 
     history: list[dict[str, Any]] = []
+    def persist_validation_history(row: dict[str, Any]) -> None:
+        payload = {key: row.get(key) for key in ("evaluation", "loss", "valid", "error", "inertia_mm4", "clearance_mm", "measurement_data", "build_seconds", "section_measurement_seconds", "validation_seconds", "validation_report", "profile_parameters", "cut_tool_positions")}
+        with (out / "validation_history.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(payload, ensure_ascii=False, allow_nan=False) + "\n")
     cache: dict[tuple[float, ...], tuple[float, dict[str, Any] | None]] = {}
     evaluations = 0
     invalid_loss = 1e8
@@ -1630,49 +1649,113 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
             cache_hits=diagnostics["cache_hits"],
         )
         params, profile_rows, position_rows = decode(candidate_x)
+        validation_report = None
+        candidate_build_seconds = 0.0
+        candidate_section_seconds = 0.0
+        candidate_validation_seconds = 0.0
         try:
+            candidate_build_started = time.perf_counter()
             candidate = timed_execute(parameterized, params)
-            if require_single_solid and len(candidate.Solids()) != 1:
-                raise ValueError("Оптимизация разделила деталь на несколько тел.")
-            bbox = _bbox_tuple(candidate)
-            bbox_error = max(abs(a - b) for a, b in zip(bbox, original_bbox))
-            if bbox_error > bbox_tolerance_mm:
-                raise ValueError(f"Изменился внешний габарит детали (максимальное отклонение {bbox_error:.6g} мм; допуск {bbox_tolerance_mm:.6g} мм).")
-            volume = float(candidate.Volume())
-            volume_error = abs(volume - original_volume) / max(abs(original_volume), 1.0)
-            if volume_error > effective_volume_tolerance:
-                raise ValueError(f"Изменился объём материала на {volume_error * 100:.6g}% (допуск {effective_volume_tolerance * 100:.6g}%).")
-            inertia, section_records, clearance = timed_section(candidate)
-            if min_wall_mm > 0 and clearance is None:
-                raise ValueError("Не удалось подтвердить минимальный зазор в выбранных сечениях.")
-            if clearance is None:
-                clearance = math.inf
-            violation = max(0.0, min_wall_mm - clearance)
-            loss = -(inertia / max(initial_inertia, 1.0)) + penalty_weight * (violation / max(min_wall_mm, 1.0)) ** 2
+            candidate_build_seconds = time.perf_counter() - candidate_build_started
+            validation_started = time.perf_counter()
+            candidate_brep_result = build_brep_integrity_result(
+                candidate, expected_solids=1 if require_single_solid else None,
+            )
+            candidate_validation_seconds += time.perf_counter() - validation_started
+            if candidate_brep_result.status.value != "passed":
+                validation_report = brep_only_validation_report(
+                    candidate_brep_result,
+                    metadata={"stage": "candidate_brep_gate", "evaluation": evaluations},
+                )
+                diagnostics["validation_seconds"] += candidate_validation_seconds
+                raise CandidateValidationError(validation_report)
+            candidate_section_started = time.perf_counter()
+            measurement = timed_section(candidate)
+            candidate_section_seconds = time.perf_counter() - candidate_section_started
+            validation_started = time.perf_counter()
+            validation_report = build_candidate_validation_report(
+                candidate, original_shape, measurement,
+                expected_solids=1 if require_single_solid else None,
+                max_relative_volume_change=effective_volume_tolerance,
+                max_bbox_delta_mm=bbox_tolerance_mm,
+                minimum_clearance_mm=min_wall_mm,
+                metadata={"stage": "candidate", "evaluation": evaluations},
+                brep_result=candidate_brep_result,
+            )
+            candidate_validation_seconds += time.perf_counter() - validation_started
+            diagnostics["validation_seconds"] += candidate_validation_seconds
+            if validation_report.candidate_status.value != "passed":
+                raise CandidateValidationError(validation_report)
+            inertia, section_records, clearance = measurement
+            if inertia is None or not math.isfinite(inertia) or inertia <= 0:
+                raise CandidateValidationError(validation_report)
+            violation = max(0.0, min_wall_mm - clearance) if clearance is not None else 0.0
+            loss = -(inertia / max(initial_inertia, 1.0))
             record = {
                 "inertia_mm4": inertia, "clearance_mm": clearance,
-                "volume_mm3": volume, "volume_change_percent": (volume / original_volume - 1.0) * 100.0,
-                "bbox_mm": bbox, "section_records": section_records,
+                "clearance_samples_mm": list(measurement.clearance_samples_mm),
+                "objective_coverage": dict(measurement.objective_coverage),
+                "clearance_coverage": dict(measurement.clearance_coverage),
+                "measurement_data": measurement.to_dict(),
+                "validation_report": validation_report.to_dict(),
+                "build_seconds": candidate_build_seconds,
+                "section_measurement_seconds": candidate_section_seconds,
+                "validation_seconds": candidate_validation_seconds,
+                "volume_mm3": float(candidate.Volume()),
+                "volume_change_percent": (float(candidate.Volume()) / original_volume - 1.0) * 100.0,
+                "bbox_mm": _bbox_tuple(candidate), "section_records": section_records,
                 "profile_parameters": profile_rows, "cut_tool_positions": position_rows,
-                "constraint_violation_mm": violation, "valid": violation <= 1e-5,
+                "constraint_violation_mm": violation, "valid": True,
             }
             history.append({"evaluation": evaluations, "loss": loss, **record})
+            persist_validation_history(history[-1])
             result = (float(loss), record)
-        except Exception as exc:
-            result = (invalid_loss, {"valid": False, "error": f"{type(exc).__name__}: {exc}",
-                                     "profile_parameters": profile_rows, "cut_tool_positions": position_rows})
+        except CandidateValidationError as exc:
+            validation_report = exc.report
+            error = str(exc)
+            result = (invalid_loss, {
+                "valid": False, "error": error,
+                "validation_report": validation_report.to_dict(),
+                "profile_parameters": profile_rows, "cut_tool_positions": position_rows,
+            })
             history.append({"evaluation": evaluations, "loss": invalid_loss, "valid": False,
-                            "error": result[1]["error"]})
+                           "error": error, "validation_report": validation_report.to_dict(),
+                           "build_seconds": candidate_build_seconds,
+                           "section_measurement_seconds": candidate_section_seconds,
+                           "validation_seconds": candidate_validation_seconds,
+                           "profile_parameters": profile_rows, "cut_tool_positions": position_rows})
+            persist_validation_history(history[-1])
+        except Exception as exc:
+            validation_report = inconclusive_candidate_report(
+                f"{type(exc).__name__}: {exc}", metadata={"stage": "candidate", "evaluation": evaluations}
+            )
+            error = f"{type(exc).__name__}: {exc}"
+            result = (invalid_loss, {
+                "valid": False, "error": error,
+                "validation_report": validation_report.to_dict(),
+                "profile_parameters": profile_rows, "cut_tool_positions": position_rows,
+            })
+            history.append({"evaluation": evaluations, "loss": invalid_loss, "valid": False,
+                           "error": error, "validation_report": validation_report.to_dict(),
+                           "build_seconds": candidate_build_seconds,
+                           "section_measurement_seconds": candidate_section_seconds,
+                           "validation_seconds": candidate_validation_seconds,
+                           "profile_parameters": profile_rows, "cut_tool_positions": position_rows})
+            persist_validation_history(history[-1])
         cache[key] = result
         notify_progress(
             "candidate",
             evaluations=evaluations,
             evaluation_budget=maxfun,
             cache_hits=diagnostics["cache_hits"],
+            validation_status=(validation_report.status.value if validation_report else "inconclusive"),
+            candidate_status=(validation_report.candidate_status.value if validation_report else "inconclusive"),
             execute_seconds=diagnostics["execute_seconds"],
             section_seconds=diagnostics["section_seconds"],
+            validation_seconds=diagnostics["validation_seconds"],
         )
         return result
+
 
     def objective(x: np.ndarray) -> float:
         return evaluate(x)[0]
@@ -1784,23 +1867,92 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
         best_source = best_source[:start] + replacement + best_source[end:]
     compile(best_source, str(out / "best.py"), "exec")
     (out / "best.py").write_text(best_source, encoding="utf-8")
-    best_shape = timed_execute(parameterized, best_params)
-    best_inertia, best_sections, best_clearance = timed_section(best_shape)
+    saved_best_source = (out / "best.py").read_text(encoding="utf-8")
+    compile(saved_best_source, str(out / "best.py"), "exec")
+    best_shape = timed_execute(saved_best_source)
+    validation_started = time.perf_counter()
+    best_brep_result = build_brep_integrity_result(
+        best_shape, expected_solids=1 if require_single_solid else None,
+    )
+    diagnostics["validation_seconds"] += time.perf_counter() - validation_started
+    if best_brep_result.status.value != "passed":
+        final_validation = brep_only_validation_report(best_brep_result, metadata={"stage": "final_saved_best_py_brep_gate"})
+        (out / "validation_final.json").write_text(json.dumps(final_validation.to_dict(), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+        raise RuntimeError("Saved best.py failed final B-Rep integrity: " + json.dumps(final_validation.to_dict(), ensure_ascii=False))
+    best_measurement = timed_section(best_shape)
+    best_inertia, best_sections, best_clearance = best_measurement
+    validation_started = time.perf_counter()
+    final_validation = build_candidate_validation_report(
+        best_shape, original_shape, best_measurement,
+        expected_solids=1 if require_single_solid else None,
+        max_relative_volume_change=effective_volume_tolerance,
+        max_bbox_delta_mm=bbox_tolerance_mm, minimum_clearance_mm=min_wall_mm,
+        metadata={"stage": "final_saved_best_py"},
+        brep_result=best_brep_result,
+    )
+    final_validation = append_validation_check(final_validation, saved_best_rebuild_check(
+        best_record["measurement_data"], best_measurement,
+        reference_volume_mm3=float(best_record["volume_mm3"]),
+        rebuilt_volume_mm3=float(best_shape.Volume()),
+        reference_bbox_mm=best_record["bbox_mm"], rebuilt_bbox_mm=_bbox_tuple(best_shape),
+        volume_relative_tolerance=1e-8, bbox_tolerance_mm=max(1e-7, bbox_tolerance_mm * 1e-3),
+    ))
+    diagnostics["validation_seconds"] += time.perf_counter() - validation_started
+    (out / "validation_final.json").write_text(json.dumps(final_validation.to_dict(), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+    if final_validation.candidate_status.value != "passed":
+        raise RuntimeError("Saved best.py failed final engineering validation: " + json.dumps(final_validation.to_dict(), ensure_ascii=False))
     best_volume = float(best_shape.Volume())
     best_volume_error = abs(best_volume - original_volume) / max(abs(original_volume), 1.0)
-    if best_volume_error > effective_volume_tolerance:
-        raise RuntimeError(f"Финальная CAD-модель изменила объём материала на {best_volume_error * 100:.6g}% (допуск {effective_volume_tolerance * 100:.6g}%).")
     final_bbox = _bbox_tuple(best_shape)
     final_bbox_error = max(abs(a - b) for a, b in zip(final_bbox, original_bbox))
-    if final_bbox_error > bbox_tolerance_mm:
-        raise RuntimeError(f"Финальная CAD-модель изменила внешние габариты: {final_bbox_error:.6g} мм > {bbox_tolerance_mm:.6g} мм.")
-    if min_wall_mm > 0 and (best_clearance is None or best_clearance < min_wall_mm - 1e-5):
-        raise RuntimeError("Финальная CAD-модель нарушает или не подтверждает минимальный зазор.")
-    if require_single_solid and len(best_shape.Solids()) != 1:
-        raise RuntimeError("Финальная CAD-модель содержит не одно твёрдое тело.")
-    if not best_shape.isValid():
-        raise RuntimeError("Финальная CAD-модель не прошла проверку B-Rep.")
 
+    if diagnose_3d_thickness:
+        validation_started = time.perf_counter()
+        notify_progress("validation_started", validation="experimental_3d_thickness")
+        from cadio.validation import ThicknessOptions, analyze_cadquery_shape
+        try:
+            thickness_report = analyze_cadquery_shape(
+                best_shape, options=ThicknessOptions(
+                    max_samples=thickness_max_samples, minimum_wall_mm=min_wall_mm,
+                ),
+            )
+            final_validation = append_thickness_diagnostic(final_validation, thickness_report)
+        except Exception as thickness_exc:
+            from cadio.validation import ValidationCheckResult, ValidationStatus
+            diagnostic_result = ValidationCheckResult(
+                "wall_thickness_3d", ValidationStatus.INCONCLUSIVE,
+                f"3D thickness diagnostic could not complete: {type(thickness_exc).__name__}: {thickness_exc}",
+                details={"reason": "diagnostic_exception", "exception_type": type(thickness_exc).__name__},
+                required=False,
+            )
+            final_validation = append_validation_check(final_validation, diagnostic_result)
+        thickness_violation = final_validation.candidate_status.value == "failed"
+        diagnostics["validation_seconds"] += time.perf_counter() - validation_started
+    else:
+        thickness_violation = False
+    (out / "validation_final.json").write_text(json.dumps(final_validation.to_dict(), ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
+    with (out / "validation_history.jsonl").open("w", encoding="utf-8") as validation_history_file:
+        for validation_row in history:
+            if "validation_report" in validation_row:
+                validation_history_file.write(json.dumps({
+                    "evaluation": validation_row.get("evaluation"),
+                    "loss": validation_row.get("loss"),
+                    "valid": validation_row.get("valid", False),
+                    "error": validation_row.get("error"),
+                    "inertia_mm4": validation_row.get("inertia_mm4"),
+                    "clearance_mm": validation_row.get("clearance_mm"),
+                    "measurement_data": validation_row.get("measurement_data"),
+                    "candidate_status": (validation_row.get("validation_report") or {}).get("candidate_status"),
+                    "build_seconds": validation_row.get("build_seconds"),
+                    "section_measurement_seconds": validation_row.get("section_measurement_seconds"),
+                    "validation_seconds": validation_row.get("validation_seconds"),
+                    "validation_report": validation_row["validation_report"],
+                    "profile_parameters": validation_row.get("profile_parameters", []),
+                    "cut_tool_positions": validation_row.get("cut_tool_positions", []),
+                }, ensure_ascii=False, allow_nan=False) + "\n")
+    notify_progress("validation_complete", candidate_status=final_validation.candidate_status.value)
+    if thickness_violation:
+        raise RuntimeError("Experimental 3D thickness sampling found a confirmed violation: " + json.dumps(thickness_report.to_dict(), ensure_ascii=False))
     notify_progress("export_started", evaluations=evaluations)
     export_started = time.perf_counter()
     cq.exporters.export(original_shape, str(out / "initial.step"))
@@ -1881,7 +2033,16 @@ def optimize_cut_features(source: str, out_dir: str | Path, *, bending_axis: str
             ),
         },
         "outputs": {name: str(out / name) for name in
-                    ("initial.py", "best.py", "initial.step", "best.step", "initial.stl", "best.stl", "history.csv")},
+                    ("initial.py", "best.py", "initial.step", "best.step", "initial.stl", "best.stl", "history.csv", "validation_initial.json", "validation_final.json", "validation_history.jsonl")},
+        "validation": {
+            "status": final_validation.status.value,
+            "candidate_status": final_validation.candidate_status.value,
+            "initial": initial_validation.to_dict(),
+            "final": final_validation.to_dict(),
+            "objective_coverage": best_measurement.objective_coverage,
+            "clearance_coverage": best_measurement.clearance_coverage,
+            "thickness_diagnostic_requested": diagnose_3d_thickness,
+        },
         "engineering_note": "Оптимизируется средний центральный момент инерции по нескольким сечениям. Это геометрический proxy; нагрузки, напряжения, прогиб, устойчивость и усталость не рассчитываются.",
     }
     (out / "result.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

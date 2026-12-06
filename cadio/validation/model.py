@@ -1,9 +1,9 @@
-"""Shared result models for CADio geometry validation.
+"""Shared, JSON-safe result models for CADio geometry validation.
 
-The status model is deliberately three-valued:
-- passed: every required check completed and passed;
-- failed: at least one check found a confirmed violation;
-- inconclusive: no confirmed violation was found, but evidence/coverage is incomplete.
+``status`` describes completeness of the whole report. ``candidate_status``
+separately describes whether mandatory checks admit a candidate. Diagnostic
+checks do not gate a candidate when inconclusive, but a confirmed diagnostic
+failure always rejects it.
 """
 from __future__ import annotations
 
@@ -19,6 +19,14 @@ class ValidationStatus(str, Enum):
     INCONCLUSIVE = "inconclusive"
 
 
+def _aggregate(statuses: list[ValidationStatus]) -> ValidationStatus:
+    if any(item is ValidationStatus.FAILED for item in statuses):
+        return ValidationStatus.FAILED
+    if not statuses or any(item is ValidationStatus.INCONCLUSIVE for item in statuses):
+        return ValidationStatus.INCONCLUSIVE
+    return ValidationStatus.PASSED
+
+
 def _json_safe(value: Any) -> Any:
     if isinstance(value, Enum):
         return value.value
@@ -30,7 +38,8 @@ def _json_safe(value: Any) -> Any:
         return None
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
-    return repr(value)
+    # Avoid exposing arbitrary repr() strings as if they were structured data.
+    return str(value)
 
 
 @dataclass(frozen=True)
@@ -43,6 +52,7 @@ class ValidationCheckResult:
     unit: str | None = None
     metrics: Mapping[str, Any] = field(default_factory=dict)
     details: Mapping[str, Any] = field(default_factory=dict)
+    required: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -53,6 +63,8 @@ class ValidationCheckResult:
             raise ValueError("Validation check message must be a string.")
         if not isinstance(self.metrics, Mapping) or not isinstance(self.details, Mapping):
             raise ValueError("Validation metrics/details must be mappings.")
+        if not isinstance(self.required, bool):
+            raise TypeError("Validation check required flag must be bool.")
         object.__setattr__(self, "name", self.name.strip())
         object.__setattr__(self, "metrics", dict(self.metrics))
         object.__setattr__(self, "details", dict(self.details))
@@ -61,6 +73,7 @@ class ValidationCheckResult:
         return {
             "name": self.name,
             "status": self.status.value,
+            "required": self.required,
             "message": self.message,
             "value": _json_safe(self.value),
             "limit": _json_safe(self.limit),
@@ -76,7 +89,7 @@ class ValidationReport:
     checks: tuple[ValidationCheckResult, ...]
     coverage: Mapping[str, Any] = field(default_factory=dict)
     metadata: Mapping[str, Any] = field(default_factory=dict)
-    schema_version: str = "1.0"
+    schema_version: str = "1.1"
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, ValidationStatus):
@@ -89,9 +102,24 @@ class ValidationReport:
             raise ValueError("Validation check names must be unique.")
         if not isinstance(self.coverage, Mapping) or not isinstance(self.metadata, Mapping):
             raise ValueError("Validation report coverage/metadata must be mappings.")
+        expected = _aggregate([item.status for item in checks])
+        if self.status is not expected:
+            raise ValueError(
+                f"ValidationReport status {self.status.value!r} conflicts with "
+                f"its check results ({expected.value!r})."
+            )
+        if not isinstance(self.schema_version, str) or not self.schema_version:
+            raise ValueError("schema_version must be a non-empty string.")
         object.__setattr__(self, "checks", checks)
         object.__setattr__(self, "coverage", dict(self.coverage))
         object.__setattr__(self, "metadata", dict(self.metadata))
+
+    @property
+    def candidate_status(self) -> ValidationStatus:
+        # A diagnostic inconclusive result does not gate feasibility. A
+        # confirmed diagnostic failure still does.
+        gating = [item.status for item in self.checks if item.required or item.status is ValidationStatus.FAILED]
+        return _aggregate(gating)
 
     @property
     def passed_count(self) -> int:
@@ -109,11 +137,14 @@ class ValidationReport:
         return {
             "schema_version": self.schema_version,
             "status": self.status.value,
+            "candidate_status": self.candidate_status.value,
             "summary": {
                 "checks_total": len(self.checks),
                 "passed": self.passed_count,
                 "failed": self.failed_count,
                 "inconclusive": self.inconclusive_count,
+                "required": sum(item.required for item in self.checks),
+                "diagnostic": sum(not item.required for item in self.checks),
             },
             "coverage": _json_safe(self.coverage),
             "metadata": _json_safe(self.metadata),

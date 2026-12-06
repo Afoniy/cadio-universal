@@ -162,6 +162,8 @@ class UniversalOptimizeRequest(UniversalAnalyzeRequest):
     restarts: int = Field(default=3, ge=1, le=10)
     optimize_positions: bool = False
     require_single_solid: bool = True
+    diagnose_3d_thickness: bool = False
+    thickness_max_samples: int = Field(default=2048, ge=1, le=50000)
 
 
 class UniversalDatasetAuditRequest(BaseModel):
@@ -1009,6 +1011,10 @@ def _run_universal_optimization(
                 f"Оптимизатор: перезапуск {event.get('run_index', 0)}/"
                 f"{event.get('restart_count', 0)}; проверено кандидатов {evaluations}/{budget}."
             )
+        elif phase == "validation_started":
+            message = "Выполняю дополнительную инженерную диагностику толщины 3D."
+        elif phase == "validation_complete":
+            message = f"Финальная проверка завершена: допуск {event.get('candidate_status', 'unknown')}."
         elif phase == "candidate_started":
             message = (
                 f"Строю CAD-кандидат {evaluations}/{budget}: "
@@ -1062,6 +1068,8 @@ def _run_universal_optimization(
             restarts=body.restarts,
             require_single_solid=body.require_single_solid,
             progress_callback=update_progress,
+            diagnose_3d_thickness=body.diagnose_3d_thickness,
+            thickness_max_samples=body.thickness_max_samples,
         )
 
     # The optimizer already exports these STL files from the exact B-Reps it
@@ -1070,12 +1078,11 @@ def _run_universal_optimization(
     return {
         "session_id": session_id,
         "report": report,
+        "validation": report.get("validation", {}),
         "after_metrics": None,
-        "after_face_mesh_url": None,
-        "before_mesh_url": f"/runs/{session_id}/initial.stl",
         "after_mesh_url": f"/runs/{session_id}/best.stl",
         "files": {name: f"/runs/{session_id}/{name}" for name in
-                  ("initial.step", "best.step", "initial.py", "best.py", "result.json", "history.csv")},
+                  ("initial.step", "best.step", "initial.py", "best.py", "result.json", "history.csv", "validation_initial.json", "validation_final.json", "validation_history.jsonl")},
         "verification": {
             "valid_brep": report["valid_brep"],
             "solid_count": report["solid_count"],
@@ -1085,6 +1092,8 @@ def _run_universal_optimization(
             "bbox_within_tolerance": report["optimized"]["bbox_max_deviation_mm"] <= report["settings"]["bbox_tolerance_mm"],
             "minimum_sampled_clearance_mm": report["optimized"]["minimum_sampled_clearance_mm"],
             "minimum_wall_satisfied": report["minimum_clearance_satisfied"],
+            "candidate_admissible": report.get("validation", {}).get("candidate_status") == "passed",
+            "validation_status": report.get("validation", {}).get("status", "not_run"),
         },
     }
 
@@ -1107,10 +1116,25 @@ def _execute_universal_job(job_id: str, body: UniversalOptimizeRequest, plan: di
                                 result=result, finished_at=time.time())
     except Exception as exc:
         logger.exception("Universal CADio optimization job %s failed", job_id)
+        validation_payload = None
+        session_dir = RUNS_DIR / session_id
+        for validation_name in ("validation_final.json", "validation_initial.json"):
+            validation_path = session_dir / validation_name
+            if validation_path.is_file():
+                try:
+                    validation_dict = json.loads(validation_path.read_text(encoding="utf-8"))
+                    validation_payload = {"status": validation_dict.get("status", "inconclusive"),
+                                          "candidate_status": validation_dict.get("candidate_status", "inconclusive"),
+                                          "final": validation_dict,
+                                          "thickness_diagnostic_requested": body.diagnose_3d_thickness}
+                except (OSError, ValueError, TypeError):
+                    validation_payload = None
+                if validation_payload is not None:
+                    break
         with JOBS_LOCK:
             JOBS[job_id].update(status="failed", progress="Универсальная оптимизация завершилась ошибкой.",
                                 error=f"{type(exc).__name__}: {exc}"[:6000], http_status=422,
-                                finished_at=time.time())
+                                validation=validation_payload, finished_at=time.time())
 
 
 @app.post("/api/cadio/universal/optimize")

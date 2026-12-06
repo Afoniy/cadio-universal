@@ -41,9 +41,10 @@ def attach_validation_report(
     report_dict = report.to_dict()
     diagnostics["geometry_validation"] = report_dict
     diagnostics["geometry_validation_status"] = report.status.value
+    diagnostics["geometry_validation_candidate_status"] = report.candidate_status.value
     report_allows = (
-        report.status is ValidationStatus.PASSED
-        or (report.status is ValidationStatus.INCONCLUSIVE and not reject_inconclusive)
+        report.candidate_status is ValidationStatus.PASSED
+        or (report.candidate_status is ValidationStatus.INCONCLUSIVE and not reject_inconclusive)
     )
     return Evaluation(
         metrics=metrics,

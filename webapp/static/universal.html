@@ -62,6 +62,7 @@
         <p class="small-section">Размеры вырезов оптимизируются независимо. При допуске 0 общий объём всей детали сохраняется в пределах внутреннего численного допуска (0,05%). При положительном значении допускается указанное изменение объёма. Площадь поверхности не фиксируется.</p>
         <label class="position-toggle"><input id="optimizePositions" type="checkbox"><span>Разрешить смещение целых вырезающих инструментов (только cut(tool))</span></label>
         <div class="actions"><button id="analyze" class="secondary">Анализировать геометрию</button><button id="optimize" class="primary">Запустить оптимизацию</button></div>
+        <label class="position-toggle"><input id="diagnose3dThickness" type="checkbox"><span>Дополнительно выполнить экспериментальную 3D-оценку толщины финальной модели (не является сертификатом минимальной толщины)</span></label>
         <label class="consent"><input id="consent" type="checkbox"><span>Я доверяю этому Python-коду и разрешаю его локальное выполнение CadQuery/OpenCascade. Понимаю, что AST-фильтр не является песочницей.</span></label>
         <div class="status" id="status">Загрузи модель из CADEvolve или вставь CadQuery-код, затем выполни статический анализ.</div>
       </div>
@@ -76,8 +77,14 @@
       </div>
     </section>
 
+    <section class="panel validation-panel" id="validationPanel">
+      <div class="heading"><span>05</span><div><h2>Инженерная валидация</h2><p>Обязательный допуск кандидата и отдельная экспериментальная диагностика</p></div></div>
+      <div id="validationSummary" class="empty">После оптимизации здесь появятся результаты обязательных проверок.</div>
+      <div id="validationChecks" class="validation-checks"></div>
+      <div id="thicknessDiagnostic" class="empty compact">3D thickness sampling не запускался.</div>
+    </section>
     <section class="panel results universal-results" id="results">
-      <div class="heading"><span>05</span><div><h2>Геометрия до и после</h2><p>Вращение мышью, масштабирование, цветные оси X/Y/Z. Оба окна показывают STL из результата B-Rep.</p></div></div>
+      <div class="heading"><span>06</span><div><h2>Геометрия до и после</h2><p>Вращение мышью, масштабирование, цветные оси X/Y/Z. Оба окна показывают STL из результата B-Rep.</p></div></div>
       <div class="viewers">
         <div class="viewer-card"><div class="viewer-title">ИСХОДНАЯ ДЕТАЛЬ <span id="beforeInfo">—</span></div><div id="beforeViewer" class="viewer"><div class="viewer-empty">Исходная модель появится после оптимизации</div></div></div>
         <div class="viewer-card"><div class="viewer-title">ОПТИМИЗИРОВАННАЯ ДЕТАЛЬ <span id="afterInfo">—</span></div><div id="afterViewer" class="viewer"><div class="viewer-empty">Ожидает результат</div></div></div>

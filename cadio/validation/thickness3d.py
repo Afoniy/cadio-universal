@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
+import operator
 from typing import Any, Iterable, Sequence
 
 from .model import ValidationStatus
@@ -74,7 +75,15 @@ class SurfaceMesh:
         for raw in triangles:
             if len(raw) != 3:
                 raise ValueError("Every mesh face must be a triangle.")
-            indices = tuple(int(index) for index in raw)
+            parsed = []
+            for index in raw:
+                if isinstance(index, bool):
+                    raise ValueError("Triangle indices must be integers; bool is not accepted.")
+                try:
+                    parsed.append(operator.index(index))
+                except TypeError as exc:
+                    raise ValueError("Triangle indices must be integers; fractional values are not accepted.") from exc
+            indices = tuple(parsed)
             if any(index < 0 or index >= len(normalized_vertices) for index in indices):
                 raise ValueError("Triangle index is outside the vertex array.")
             if len(set(indices)) != 3:
@@ -96,20 +105,48 @@ class ThicknessOptions:
     comparison_tolerance_mm: float = 1e-6
 
     def __post_init__(self) -> None:
-        if not isinstance(self.max_samples, int) or self.max_samples <= 0:
+        if isinstance(self.max_samples, bool):
             raise ValueError("max_samples must be a positive integer.")
+        try:
+            parsed_samples = operator.index(self.max_samples)
+        except TypeError as exc:
+            raise ValueError("max_samples must be a positive integer.") from exc
+        if parsed_samples <= 0:
+            raise ValueError("max_samples must be a positive integer.")
+        object.__setattr__(self, "max_samples", parsed_samples)
         for name in ("mesh_deflection_mm", "angular_tolerance_rad", "comparison_tolerance_mm"):
-            value = float(getattr(self, name))
+            raw = getattr(self, name)
+            if isinstance(raw, bool):
+                raise ValueError(f"{name} must be finite and positive.")
+            try:
+                value = float(raw)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{name} must be finite and positive.") from exc
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f"{name} must be finite and positive.")
+            object.__setattr__(self, name, value)
         if self.ray_start_offset_mm is not None:
-            value = float(self.ray_start_offset_mm)
+            if isinstance(self.ray_start_offset_mm, bool):
+                raise ValueError("ray_start_offset_mm must be finite and positive.")
+            try:
+                value = float(self.ray_start_offset_mm)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("ray_start_offset_mm must be finite and positive.") from exc
             if not math.isfinite(value) or value <= 0:
                 raise ValueError("ray_start_offset_mm must be finite and positive.")
+            object.__setattr__(self, "ray_start_offset_mm", value)
         if self.minimum_wall_mm is not None:
-            value = float(self.minimum_wall_mm)
+            if isinstance(self.minimum_wall_mm, bool):
+                raise ValueError("minimum_wall_mm must be finite and non-negative.")
+            try:
+                value = float(self.minimum_wall_mm)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("minimum_wall_mm must be finite and non-negative.") from exc
             if not math.isfinite(value) or value < 0:
                 raise ValueError("minimum_wall_mm must be finite and non-negative.")
+            object.__setattr__(self, "minimum_wall_mm", value)
+
+
 
 
 @dataclass(frozen=True)

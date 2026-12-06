@@ -3,16 +3,16 @@
 ## База и правила изменений
 
 - Репозиторий: `Afoniy/cadio-universal`
-- Базовый commit: `9366f15993174455841ed1278f62e2b778b2234f`
+- Базовый commit: `6b508da407385697ac429230216be907d20bfdab`
 - Целевая совместимость: существующий CADio Universal v0.5.1 и NextGen foundation.
-- Legacy Universal остаётся рабочей точкой входа до завершения дифференциального тестирования NextGen.
+- Legacy Universal остаётся основной точкой входа и использует общий GeometryValidationPipeline для допуска каждого кандидата. NextGen остаётся opt-in до завершения отдельной parity-проверки.
 - Ни одна приблизительная проверка не должна превращаться в строгий `passed`.
 
 ## Статус данного пакета
 
 | Этап | Статус | Результат |
 |---|---|---|
-| GeometryValidationPipeline | Реализован как opt-in foundation | Три статуса, единый JSON-отчёт, B-Rep/solid/volume/AABB и контроль полноты clearance |
+| GeometryValidationPipeline | Интегрирован в Legacy Universal | B-Rep/solid/volume/AABB, objective/clearance coverage, candidate admission и независимая проверка сохранённого best.py |
 | 3D Wall Thickness | Экспериментальный прототип | Mesh BVH + inward-normal first-hit rays; аналитические synthetic fixtures |
 | NextGen Integration | Реализован opt-in bridge | `ValidationAwareEvaluator`; legacy path не изменён |
 | Новые CAD-адаптеры | Не реализовано | Подготовить feature contracts и тестовые эталоны |
@@ -21,7 +21,7 @@
 
 ## 1. GeometryValidationPipeline
 
-`cadio.validation` — независимый слой над существующими `GeometrySnapshot`, `UniversalCutFeatureAdapter` и `CadQuerySectionEvaluator`. Он не импортирует приватные функции из `cadio.universal` при импорте модуля и не меняет legacy optimizer.
+`cadio.validation` предоставляет общие модели и проверки. В Legacy Universal слой вызывается в цикле оценки кандидатов; модуль не выполняет геометрические операции при импорте. NextGen использует opt-in `ValidationAwareEvaluator`.
 
 ### Статусы
 
@@ -68,12 +68,12 @@ if report.status.value != "passed":
     raise ValueError(report.to_dict())
 ```
 
-Текущий `cadio.universal._section_measure()` возвращает агрегированный минимум clearance и не предоставляет полный список каждой clearance-станции. Поэтому нельзя просто передать старое число в новый check. До изменения legacy геометрического ядра правильный результат — `inconclusive`.
+Legacy Universal теперь использует `_section_measure_detailed()` и хранит каждую objective/clearance station с fraction, статусом измерения и coverage (`requested/evaluated/missing/failed`). `_section_measure()` сохранён как совместимый tuple-wrapper и fail-closed при неполном objective coverage.
 
 ### Следующие проверки, до которых ещё не дошли
 
 - Контроль вложенности контуров на полном wire, пересечений и касаний.
-- Покрытие станций с явными `requested/evaluated/skipped/failed`.
+- Полная проверка самопересечений, касаний и вложенности контуров на уровне исходных wire/face.
 - Сравнение наружной поверхности/оболочки по адаптивной сетке, а не только AABB.
 - Сохранение числа и связности solids, shell, faces и локальных feature regions.
 - Регрессионные тесты, где AABB сохраняется, а локальный выступ/выемка меняет поверхность.
@@ -150,7 +150,7 @@ validated_evaluator = ValidationAwareEvaluator(
 
 `report_factory(design, evaluation)` должен построить/получить именно candidate shape и сформировать `ValidationReport`. В строгом режиме `failed` и `inconclusive` выставляют `Evaluation.valid=False`.
 
-Существующие `webapp/server.py`, `cadio/universal.py` и UI не переведены на bridge в этом пакете. Следующий безопасный шаг — parity harness: один и тот же набор исходных моделей и параметров прогнать через legacy Universal и NextGen, сравнить B-Rep validity, volume, AABB, station data, оптимум и историю, затем переключать только отдельные endpoints за feature flag.
+Legacy Universal, API и UI теперь используют отчёт Validation Pipeline. NextGen остаётся opt-in: его evaluator сообщает `geometry_validation=not_run`, пока новый pipeline не подключён через `ValidationAwareEvaluator`. Дифференциальный parity harness Legacy/NextGen остаётся отдельной будущей задачей до глобального переключения.
 
 ## 4. Новые CAD-адаптеры
 
@@ -191,11 +191,23 @@ Solver executable и версия должны фиксироваться в о�
 
 ## 7. Известные ограничения текущего репозитория
 
-См. `TECHNICAL_AUDIT_RU.md`, `KNOWN_LIMITATIONS_RU.md`, `ARCHITECTURE_MAP_RU.md`, `TEST_COVERAGE_PLAN_RU.md` и `ROADMAP_RU.md` в этом пакете. В частности:
+Ключевые ограничения реализации:
 - legacy CadQuery source исполняется через `exec`; AST preflight не является sandbox;
 - текущий clearance — sampled section clearance, не глобальная 3D wall thickness;
 - AABB preservation не равен полной внешней surface preservation;
 - web job orchestration не изолирует долгий/зависший OCCT вызов отдельным killable process;
 - часть NextGen ещё зависит от приватных функций legacy модуля;
 - installer для construction graph требует отсутствующий `payload` в чистом clone;
-- нет CI workflow и одной tested dependency lock-конфигурации.
+- добавлен GitHub Actions workflow для Engineering Validation и regression suites; единой полностью pinned dependency lock-конфигурации по-прежнему нет.
+
+
+## 8. Интеграция Engineering Validation 0.6.0-alpha2
+
+- Каждый Legacy Universal candidate проходит B-Rep integrity, solid count, volume, six-extrema AABB, objective coverage и clearance coverage проверки до попадания в feasible archive.
+- Статус отчёта включает обязательные и диагностические проверки; `candidate_status` определяет допуск. Необязательный `inconclusive` диагностический результат не скрывается, а подтверждённый `failed` не допускает кандидата.
+- Сохранённый `best.py` перечитывается и перестраивается независимо. STEP/STL создаются после повторной проверки этой геометрии.
+- `validation_initial.json`, `validation_final.json` и `validation_history.jsonl` сохраняют диагностические сведения.
+- Mesh/BVH 3D wall-thickness остаётся экспериментальной опциональной диагностикой, не запускается в каждой итерации и не доказывает глобальный minimum thickness.
+- FEA, напряжения, прогиб, fatigue и safety-factor расчёты не реализованы.
+
+Подробный контракт и команды запуска тестов приведены в [`CADIO_VALIDATION_INTEGRATION_RU.md`](CADIO_VALIDATION_INTEGRATION_RU.md).

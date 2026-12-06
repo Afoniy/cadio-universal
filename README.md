@@ -1,5 +1,14 @@
 ﻿# CADio Universal
 
+
+## Engineering Validation integration
+
+The Legacy Universal optimizer validates each candidate through the shared
+three-state Engineering Validation layer. See
+[`docs/CADIO_VALIDATION_INTEGRATION_RU.md`](docs/CADIO_VALIDATION_INTEGRATION_RU.md)
+for required-vs-diagnostic status semantics, section coverage, saved `best.py`
+rebuild checks, experimental 3D thickness limits, and regression commands.
+
 ## Геометрический анализ и параметрическая оптимизация CAD-моделей
 
 **CADio Universal** — экспериментальный инструмент для анализа Python-кода на CadQuery, извлечения поддерживаемых геометрических операций и параметрической оптимизации расположения инструментов вырезания.

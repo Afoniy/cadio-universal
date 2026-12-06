@@ -122,7 +122,7 @@ $('optimize').addEventListener('click', async()=>{
     } else if(!lastAnalysis.optimization_supported) {
       throw new Error('Последний анализ показал несовместимость. Исправь промпт/модель и запусти анализ заново.');
     }
-    const body={...requestBody(),confirm_execution:true,min_wall:Number($('minWall').value),steps:Number($('steps').value),max_axis_scale:Number($('maxScale').value),objective_stations:Number($('stations').value),optimize_sizes:$('optimizeSizes').checked,max_size_scale:Number($('maxSizeScale').value),max_volume_change_percent:Number($('maxVolumeChange').value),clearance_stations:Number($('clearanceStations').value),seed:42,restarts:Number($('restarts').value),optimize_positions:$('optimizePositions').checked,require_single_solid:!$('allowMultipleSolids').checked};
+    const body={...requestBody(),confirm_execution:true,min_wall:Number($('minWall').value),steps:Number($('steps').value),max_axis_scale:Number($('maxScale').value),objective_stations:Number($('stations').value),optimize_sizes:$('optimizeSizes').checked,max_size_scale:Number($('maxSizeScale').value),max_volume_change_percent:Number($('maxVolumeChange').value),clearance_stations:Number($('clearanceStations').value),seed:42,restarts:Number($('restarts').value),optimize_positions:$('optimizePositions').checked,require_single_solid:!$('allowMultipleSolids').checked,diagnose_3d_thickness:$('diagnose3dThickness').checked,thickness_max_samples:2048};
     status('Оптимизация запущена. Каждый кандидат заново строится через CadQuery/OpenCascade; проверяются B-Rep, габариты, допустимый объём и выборочные зазоры…');
     const queued=await api('/api/cadio/universal/optimize',{method:'POST',body:JSON.stringify(body)});
     let job=null;
@@ -132,7 +132,10 @@ $('optimize').addEventListener('click', async()=>{
       await new Promise(resolve=>setTimeout(resolve,700));
       job=await api(queued.poll_url);
       if(job.status==='success') break;
-      if(job.status==='failed') throw new Error(job.error || 'CAD-задача завершилась ошибкой.');
+      if(job.status==='failed') {
+        if(job.validation) renderValidation(job.validation);
+        throw new Error(job.error || 'CAD-задача завершилась ошибкой.');
+      }
       const elapsedSeconds = Math.floor((Date.now() - pollStarted) / 1000);
       const elapsedLabel = elapsedSeconds >= 60
         ? `${Math.floor(elapsedSeconds / 60)} мин ${elapsedSeconds % 60} с`
@@ -141,6 +144,7 @@ $('optimize').addEventListener('click', async()=>{
     }
     const data=job.result;
     if(!data) throw new Error('Задача завершилась без отчёта.');
+    renderValidation(data.validation || data.report?.validation || null);
     renderResult(data);
     const r=data.report;
     status(`Готово. Изменение среднего момента инерции ${r.relative_improvement_percent.toFixed(4)}%. B-Rep валиден; изменение объёма ${r.volume_change_percent.toFixed(5)}%.`,'success');
@@ -173,6 +177,31 @@ function makeViewer(hostId) {
   const observer=new ResizeObserver(resize);observer.observe(host);resize();
   function animate(){requestAnimationFrame(animate);controls.update();renderer.render(scene,camera);}animate();
   viewers.push(viewer);return viewer;
+}
+function validationLabel(status){
+  if(status==='passed') return 'ПРОЙДЕНО';
+  if(status==='failed') return 'НАРУШЕНИЕ';
+  return 'НЕ ДОКАЗАНО / НЕДОСТАТОЧНО ДАННЫХ';
+}
+function renderValidation(validation){
+  const summary=$('validationSummary'), host=$('validationChecks'), thickness=$('thicknessDiagnostic');
+  if(!validation){summary.textContent='Сервер не вернул validation report.';host.innerHTML='';return;}
+  summary.className='validation-summary';
+  summary.textContent=`Статус отчёта: ${validationLabel(validation.status)} · Допуск кандидата: ${validationLabel(validation.candidate_status)}`;
+  const finalReport=validation.final || validation;
+  const checks=finalReport.checks || [];
+  host.innerHTML=checks.map(check=>{
+    const m=check.metrics||{};
+    const hasCoverage=['requested','evaluated','missing','failed'].some(key=>m[key]!==undefined);
+    const coverage=hasCoverage?` · Станции: запрошено ${m.requested??'—'}, рассчитано ${m.evaluated??'—'}, пропущено ${m.missing??'—'}, нарушений ${m.failed??'—'}`:'';
+    return `<div class="validation-row ${check.status==='passed'?'is-passed':check.status==='failed'?'is-failed':'is-unknown'}"><div><strong>${esc(check.name)}</strong><small>${esc(check.message)}${esc(coverage)}</small></div><span>${validationLabel(check.status)}</span><em>${check.required?'ОБЯЗАТЕЛЬНАЯ':'ДИАГНОСТИКА'}</em></div>`;
+  }).join('') || '<div class="empty">Нет отдельных результатов проверок.</div>';
+  const diagnostic=checks.find(check=>check.name==='wall_thickness_3d');
+  if(!diagnostic){thickness.textContent=validation.thickness_diagnostic_requested?'3D thickness report отсутствует.':'3D thickness sampling не запускался.';return;}
+  const m=diagnostic.metrics||{};
+  thickness.className='analysis-card';
+  const warnings=(diagnostic.details?.warnings||[]).map(String);
+  thickness.textContent=`Экспериментальная 3D-оценка: ${validationLabel(diagnostic.status)}. Минимум выборки: ${m.minimum_sampled_mm ?? 'нет данных'} мм; выборок: ${m.sample_count ?? 0}; ray hits: ${m.ray_hit_count ?? 0}; coverage: ${m.sample_coverage ?? 0}. ${warnings.length?'Предупреждения: '+warnings.join('; ')+'. ':''}Это не глобальный сертификат минимальной толщины.`;
 }
 const beforeViewer=makeViewer('beforeViewer'), afterViewer=makeViewer('afterViewer');
 let syncLock=false;
